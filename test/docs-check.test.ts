@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { checkFencedExamples, checkRelativeLinks } from '../scripts/check-docs.mjs';
@@ -72,5 +72,36 @@ describe('documentation checks', () => {
     expect(errors[0]).toContain('README.md:7: invalid JSON example');
     expect(errors[1]).toContain('README.md:10: invalid YAML example');
     expect(errors[2]).toBe('README.md:16: unclosed JSON fenced example');
+  });
+});
+
+describe('cycle 0 manifest backfill docs (#99)', () => {
+  const guide = readFileSync('docs/cycle-0-manifest-backfill.md', 'utf8');
+  const summary = readFileSync('docs/SUMMARY.md', 'utf8');
+  const maintainers = readFileSync('docs/for-maintainers.md', 'utf8');
+
+  it('is linked from the docs table of contents and maintainer guide', () => {
+    expect(summary).toContain('./cycle-0-manifest-backfill.md');
+    expect(maintainers).toContain('./cycle-0-manifest-backfill.md');
+  });
+
+  it('documents the manual cycle 0 close and artifact backfill steps', () => {
+    for (const token of [
+      'cycle_id',
+      'since',
+      'dry_run',
+      'commit_manifest',
+      'manifests/cycle-0.dry-run.json',
+      'manifests/cycle-0.json',
+      'cycle-0-manifest',
+      'npm run verify:manifest -- 0',
+      'npm run verify:manifest -- manifests/cycle-0.json',
+      'get_cycle_info(0)',
+      'post_cycle_root',
+    ]) {
+      expect(guide).toContain(token);
+    }
+    expect(guide).toMatch(/never post cycle 0 again/i);
+    expect(guide).toMatch(/90 days/);
   });
 });
