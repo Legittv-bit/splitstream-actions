@@ -46,6 +46,7 @@ src/verify-manifest.ts         manifest verification logic + CLI runner
 src/verify-manifest-cli.ts     standalone verify:manifest entrypoint
 src/relay.ts                   Soroban RPC: cycle query, build/sign/submit/confirm
 schemas/splitstream.schema.ts  the zod registry schema
+schemas/distribution-manifest.schema.json  JSON Schema for distribution manifests
 Cargo.toml                     Rust workspace root
 contracts/vault/src/           the Soroban vault (lib, storage, merkle, claims)
 contracts/vault/src/test.rs    Rust tests incl. the shared golden Merkle fixture

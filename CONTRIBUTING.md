@@ -59,6 +59,7 @@ src/manifest.ts              floor payout formula + dust remainder + manifest
 src/merkle.ts                leaf XDR hashing + sorted-pair tree
 src/relay.ts                 Soroban RPC: cycle query, build/sign/submit/confirm
 schemas/splitstream.schema.ts  zod schema (exported for reuse/tests)
+schemas/distribution-manifest.schema.json  JSON Schema for distribution manifests
 Cargo.toml                   Rust workspace root (contract build profile)
 contracts/vault/src/         Soroban vault: lib, storage, merkle, claims, errors
 contracts/vault/src/test.rs  Rust tests incl. the shared golden Merkle fixture

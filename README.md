@@ -355,6 +355,9 @@ The action is the **producer** of this format; [splitstream-sdk-cli] consumes it
 }
 ```
 
+The machine-readable JSON Schema for this format is
+[`schemas/distribution-manifest.schema.json`](schemas/distribution-manifest.schema.json).
+
 All amounts are decimal strings (stroops). `totalIssuesClosed` is the sum of
 `entries[].issuesClosed` — the payout denominator. `dustRemainder` is always
 present — even when it is `"0"`. `version` is the manifest format version
