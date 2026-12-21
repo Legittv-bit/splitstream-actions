@@ -390,7 +390,9 @@ odd node is promoted unchanged. Leaves are ordered by **ascending stellar pubkey
 bytes** (deterministic, independent of handle casing), so the root is
 reproducible from the manifest alone. [`contracts/vault/src/merkle.rs`](contracts/vault/src/merkle.rs)
 implements exactly this and is pinned to the same fixture; a relocation or
-re-implementation of the contract must keep both.
+re-implementation of the contract must keep both. `src/merkle.ts` also exports
+`getMerkleProof()` and `verifyMerkleProof()`, which checks a proof against a root
+and rejects tampered siblings.
 
 The cross-language golden test (`test/merkle.test.ts` +
 `test/fixtures/merkle.golden.json`) pins the leaf hash and tree roots; see

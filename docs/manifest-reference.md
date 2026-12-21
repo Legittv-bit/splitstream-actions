@@ -141,6 +141,29 @@ A sorted-pair Merkle tree:
 sorting; a tree that concats children in insertion order produces a different
 root and rejects every claim.
 
+## Verifying a proof
+
+`src/merkle.ts` exports `getMerkleProof(tree, stellar, amount)` to extract the
+bottom-up sibling hashes for a leaf, and
+`verifyMerkleProof(stellar, amount, proof, root)` to check them against a root.
+The verifier recomputes the leaf hash, folds each sibling with sorted-pair
+hashing, and returns `true` only when the result equals `root`. A tampered
+sibling, wrong amount, truncated or extended proof, or a different root returns
+`false`. A malformed proof or root (not a 32-byte hash), an invalid Stellar key,
+or an out-of-range i128 amount throws `MerkleError`.
+
+Proof siblings and the root may be passed as `Buffer`s or as 64-character hex
+strings — the form written to manifest `entries[].proof` and `merkleRoot`:
+
+```ts
+const ok = verifyMerkleProof(
+  entry.stellar,
+  BigInt(entry.amount),
+  entry.proof ?? [],
+  manifest.merkleRoot,
+);
+```
+
 The golden fixture `test/fixtures/merkle.golden.json` pins the leaf pre-image
 bytes, the leaf hash, and a 3-leaf root (odd-node promotion) plus a 4-leaf root.
 See the [developer guide](./developer-guide.md#verifying-the-merkle-implementation)

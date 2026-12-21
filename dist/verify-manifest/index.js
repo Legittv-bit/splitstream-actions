@@ -15437,6 +15437,65 @@ function buildMerkleRoot(entries) {
     }
     return { root: level[0], leaves: levels[0], levels };
 }
+/**
+ * Extracts the bottom-up sorted-pair Merkle proof (sibling hashes) for a
+ * `(stellarPubkey, amount)` leaf from a tree built by {@link buildMerkleRoot}.
+ *
+ * Matches `contracts/vault/src/merkle.rs::verify_proof`: at each level where
+ * the node has a sibling, that sibling is appended; an odd promoted node adds
+ * no sibling at that level.
+ */
+function merkle_getMerkleProof(tree, stellarPubkey, amount) {
+    const target = leafHash(stellarPubkey, amount);
+    let idx = tree.leaves.findIndex((leaf) => leaf.equals(target));
+    if (idx === -1) {
+        throw new MerkleError(`leaf for (${stellarPubkey}, ${amount}) is not present in the Merkle tree`);
+    }
+    const proof = [];
+    for (let levelIdx = 0; levelIdx < tree.levels.length - 1; levelIdx++) {
+        const level = tree.levels[levelIdx];
+        const siblingIdx = idx % 2 === 0 ? idx + 1 : idx - 1;
+        if (siblingIdx < level.length) {
+            proof.push(level[siblingIdx]);
+        }
+        idx = Math.floor(idx / 2);
+    }
+    return proof;
+}
+function toHash32(value, label) {
+    if (typeof value === 'string') {
+        if (!/^[0-9a-fA-F]{64}$/.test(value)) {
+            throw new MerkleError(`${label} must be 32 bytes encoded as exactly 64 hex characters`);
+        }
+        return Buffer.from(value, 'hex');
+    }
+    if (!Buffer.isBuffer(value) || value.length !== 32) {
+        throw new MerkleError(`${label} must be a 32-byte hash`);
+    }
+    return value;
+}
+/**
+ * Verifies a sorted-pair Merkle proof for `(stellarPubkey, amount)` against
+ * `root`, mirroring `contracts/vault/src/merkle.rs::verify_proof`.
+ *
+ * Returns `true` only when folding every sibling into the leaf hash reproduces
+ * `root`. A tampered sibling, wrong amount, truncated or extended proof, or a
+ * different root returns `false`. Siblings and `root` may be raw `Buffer`s or
+ * 64-character hex strings (the manifest proof format). Malformed hashes and
+ * invalid leaf inputs throw `MerkleError`.
+ */
+function verifyMerkleProof(stellarPubkey, amount, proof, root) {
+    if (!Array.isArray(proof)) {
+        throw new MerkleError('proof must be an array of 32-byte sibling hashes');
+    }
+    const rootBytes = toHash32(root, 'root');
+    const siblings = proof.map((sibling, index) => toHash32(sibling, `proof[${index}]`));
+    let hash = leafHash(stellarPubkey, amount);
+    for (const sibling of siblings) {
+        hash = hashSortedPair(hash, sibling);
+    }
+    return hash.equals(rootBytes);
+}
 
 // EXTERNAL MODULE: ./node_modules/yaml/dist/index.js
 var dist = __nccwpck_require__(8815);
@@ -24763,6 +24822,8 @@ function registry_findContributor(registry, github) {
 
 
 
+
+
 /**
  * Issue-count -> payout computation. The formula is FROZEN (shared contract
  * with splitstream-core and splitstream-sdk-cli):
@@ -25018,16 +25079,106 @@ function verifyManifest(raw, options = {}) {
     return { manifest, computedRoot };
 }
 function buildManifest(opts) {
+    const entries = opts.merkle === undefined
+        ? opts.entries
+        : opts.entries.map((entry) => ({
+            ...entry,
+            proof: getMerkleProof(opts.merkle, entry.stellar, BigInt(entry.amount)).map((sibling) => sibling.toString('hex')),
+        }));
     return {
         version: MANIFEST_FORMAT_VERSION,
         cycleId: opts.cycleId,
         generatedAt: opts.generatedAt ?? new Date().toISOString(),
         poolAmount: opts.poolAmount,
         totalIssuesClosed: opts.totalIssuesClosed,
-        entries: opts.entries,
+        entries,
         dustRemainder: opts.dustRemainder,
         merkleRoot: opts.merkleRoot,
     };
+}
+/**
+ * Rejects a cycle window that starts before the last committed manifest was
+ * generated. Such a window overlaps the previous cycle and could count the
+ * same merged PRs twice. A `since` exactly equal to the last `generatedAt`
+ * is the normal, non-overlapping boundary; with no committed manifest
+ * (cycle 0) any valid `since` is allowed.
+ */
+function assertNonOverlappingCycleWindow(sinceIso, lastWindow) {
+    const sinceMs = Date.parse(sinceIso);
+    if (Number.isNaN(sinceMs)) {
+        throw new ManifestError(`since must be a valid ISO 8601 timestamp, got '${sinceIso}'`);
+    }
+    if (lastWindow === null)
+        return;
+    if (sinceMs < Date.parse(lastWindow.generatedAt)) {
+        throw new ManifestError(`since '${sinceIso}' precedes the last committed manifest's generatedAt ` +
+            `'${lastWindow.generatedAt}' (cycle ${lastWindow.cycleId}); refusing to start an ` +
+            `overlapping cycle window that could double-count merged PRs`);
+    }
+}
+function markdownCell(value) {
+    return value.replaceAll('|', '\\|').replaceAll(/\r?\n/g, ' ');
+}
+/**
+ * Human-readable markdown summary of a distribution manifest, shared by the
+ * job summary and the run log so the two can never drift apart. Pure
+ * formatting — amounts stay decimal strings, exactly as recorded.
+ */
+function buildManifestSummaryMarkdown(manifest, opts = {}) {
+    const lines = [
+        `## Distribution manifest — cycle ${manifest.cycleId}`,
+        '',
+        `- Generated: \`${manifest.generatedAt}\``,
+        `- Pool: \`${manifest.poolAmount}\` stroops`,
+        `- Total issues closed: ${manifest.totalIssuesClosed}`,
+        `- Dust remainder: \`${manifest.dustRemainder}\` stroops (left in vault)`,
+        `- Merkle root: \`${manifest.merkleRoot}\``,
+    ];
+    if (opts.manifestPath !== undefined) {
+        lines.push(`- Manifest: \`${opts.manifestPath}\``);
+    }
+    if (opts.dryRun !== undefined) {
+        lines.push(`- Dry run: ${opts.dryRun ? 'yes' : 'no'}`);
+    }
+    lines.push('', '| Contributor | Issues closed | Amount (stroops) | Stellar |', '| --- | ---: | ---: | --- |');
+    if (manifest.entries.length === 0) {
+        lines.push('| _none_ | 0 | 0 | — |');
+    }
+    else {
+        for (const entry of manifest.entries) {
+            lines.push(`| ${markdownCell(entry.github)} | ${entry.issuesClosed} | ${entry.amount} | ${markdownCell(entry.stellar)} |`);
+        }
+    }
+    return `${lines.join('\n')}\n`;
+}
+/**
+ * Writes a manifest atomically: the JSON goes to a uniquely named temp file
+ * in the same directory, is flushed to disk, and is then renamed over the
+ * target. A crash mid-write can therefore only leave a stray temp file —
+ * never a truncated `cycle-<id>.json` in the audit trail. On failure the
+ * temp file is removed and any pre-existing manifest is left untouched.
+ */
+function writeManifestAtomically(manifestPath, manifest) {
+    const dir = dirname(manifestPath);
+    const tempPath = join(dir, `.${basename(manifestPath)}.tmp-${process.pid}-${randomUUID()}`);
+    try {
+        mkdirSync(dir, { recursive: true });
+        const fd = openSync(tempPath, 'wx');
+        try {
+            writeFileSync(fd, `${JSON.stringify(manifest, null, 2)}\n`);
+            fsyncSync(fd);
+        }
+        finally {
+            closeSync(fd);
+        }
+        renameSync(tempPath, manifestPath);
+    }
+    catch (err) {
+        rmSync(tempPath, { force: true });
+        if (err instanceof ManifestError)
+            throw err;
+        throw new ManifestError(`cannot write manifest '${manifestPath}' atomically: ${describeError(err)}`, { cause: err });
+    }
 }
 
 ;// CONCATENATED MODULE: ./src/verify-manifest.ts
