@@ -75,33 +75,29 @@ describe('documentation checks', () => {
   });
 });
 
-describe('cycle 0 manifest backfill docs (#99)', () => {
-  const guide = readFileSync('docs/cycle-0-manifest-backfill.md', 'utf8');
-  const summary = readFileSync('docs/SUMMARY.md', 'utf8');
-  const maintainers = readFileSync('docs/for-maintainers.md', 'utf8');
+describe('Merkle golden fixture regeneration docs (#112)', () => {
+  const contributing = readFileSync('CONTRIBUTING.md', 'utf8');
+  const developerGuide = readFileSync('docs/developer-guide.md', 'utf8');
+  const fixture = JSON.parse(readFileSync('test/fixtures/merkle.golden.json', 'utf8')) as {
+    $comment: string;
+  };
 
-  it('is linked from the docs table of contents and maintainer guide', () => {
-    expect(summary).toContain('./cycle-0-manifest-backfill.md');
-    expect(maintainers).toContain('./cycle-0-manifest-backfill.md');
+  it('documents regeneration on both the Rust and TypeScript sides in one commit', () => {
+    expect(contributing).toContain('### Regenerating the fixture (TS + Rust, one commit)');
+    expect(contributing).toContain('contracts/vault/src/test.rs');
+    expect(contributing).toContain('cargo test --workspace print_golden_fixture_values -- --nocapture');
+    expect(contributing).toContain('src/merkle.ts');
+    expect(contributing).toContain('node --input-type=module');
+    expect(contributing).toContain('**one commit**');
+    for (const field of ['leaf.leafPayloadHex', 'leaf.leafHex', 'tree3.rootHex', 'tree4.rootHex']) {
+      expect(contributing).toContain(field);
+    }
+    expect(contributing).toContain('GOLDEN3_ROOT');
+    expect(contributing).toContain('GOLDEN4_ROOT');
   });
 
-  it('documents the manual cycle 0 close and artifact backfill steps', () => {
-    for (const token of [
-      'cycle_id',
-      'since',
-      'dry_run',
-      'commit_manifest',
-      'manifests/cycle-0.dry-run.json',
-      'manifests/cycle-0.json',
-      'cycle-0-manifest',
-      'npm run verify:manifest -- 0',
-      'npm run verify:manifest -- manifests/cycle-0.json',
-      'get_cycle_info(0)',
-      'post_cycle_root',
-    ]) {
-      expect(guide).toContain(token);
-    }
-    expect(guide).toMatch(/never post cycle 0 again/i);
-    expect(guide).toMatch(/90 days/);
+  it('links the fixture comment and developer guide to the procedure', () => {
+    expect(fixture.$comment).toContain("CONTRIBUTING.md 'Regenerating the fixture'");
+    expect(developerGuide).toContain('../CONTRIBUTING.md#regenerating-the-fixture');
   });
 });
