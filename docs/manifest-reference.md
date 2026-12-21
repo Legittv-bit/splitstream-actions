@@ -144,7 +144,8 @@ root and rejects every claim.
 The golden fixture `test/fixtures/merkle.golden.json` pins the leaf pre-image
 bytes, the leaf hash, and a 3-leaf root (odd-node promotion) plus a 4-leaf root.
 See the [developer guide](./developer-guide.md#verifying-the-merkle-implementation)
-for how to re-verify it against splitstream-core's Rust implementation.
+for how to re-verify it against splitstream-core's Rust implementation and how
+to regenerate it on both sides in one commit.
 
 ## Where manifests live, and why the newest one is the source of truth
 

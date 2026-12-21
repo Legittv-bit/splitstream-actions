@@ -76,21 +76,23 @@ the Rust SDK's `nativeToScVal` for amounts up to `2^127 - 1` and down to
 against `merkle::leaf_hash` / `hash_pair`, so the TypeScript producer and the
 Soroban verifier are pinned to one fixture.
 
-Procedure after any change to `src/merkle.ts`, or to splitstream-core's
-`merkle.rs`:
+Procedure after any change to `src/merkle.ts`, to
+`contracts/vault/src/merkle.rs`, or to splitstream-core's `merkle.rs`:
 
-1. In a checkout of `splitstream-core`, regenerate the same three values from
-   Rust (`Address::to_xdr` + `i128::to_xdr` concatenated, then `sha256`, and the
-   same pair/tree construction). [CONTRIBUTING.md](../CONTRIBUTING.md#merkle-golden-fixture)
-   carries a runnable `cargo test` snippet and the expected hex.
-2. Compare against the fixture. The last recorded cross-check, on **2026-09-10**
-   against `Oyinkans0la12/splitstream-core@main` (soroban-sdk 27.0.6), matched
-   all three: leaf `e89c8b63…33c206`, `tree3` `42cb7efa…0663f94f`, `tree4`
-   `b9f5a8ae…36197b24`.
-3. If the Rust value differs, **fix `src/merkle.ts` first.** Update the fixture
-   only once both implementations agree, in the same commit, and record the new
-   values there too. Never re-pin the fixture to make a failing test pass — the
-   fixture is pinned to the contract's implementation, not this repo's.
+1. Regenerate all four values on the Rust side first (`contracts/vault/src/test.rs`,
+   authoritative), then on the TypeScript side (`src/merkle.ts`). The runnable
+   Rust snippet, the Node command, and the full step list are in
+   [CONTRIBUTING.md](../CONTRIBUTING.md#regenerating-the-fixture).
+2. Compare the two outputs and the fixture. The last recorded cross-check, on
+   **2026-09-10** against `Oyinkans0la12/splitstream-core@main` (soroban-sdk
+   27.0.6), matched all three: leaf `e89c8b63…33c206`, `tree3`
+   `42cb7efa…0663f94f`, `tree4` `b9f5a8ae…36197b24`.
+3. If the Rust value differs, **fix `src/merkle.ts` first.** Update
+   `test/fixtures/merkle.golden.json` and the Rust constants in
+   `contracts/vault/src/test.rs` only once both implementations agree, in the
+   same commit, and record the new values there too. Never re-pin the fixture to
+   make a failing test pass — the fixture is pinned to the contract's
+   implementation, not this repo's.
 
 `splitstream-core`'s `merkle.rs` is frozen; treat any change to it as a breaking
 protocol change and re-run this cross-check before trusting a relayed root.

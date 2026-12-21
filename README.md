@@ -394,8 +394,9 @@ re-implementation of the contract must keep both.
 
 The cross-language golden test (`test/merkle.test.ts` +
 `test/fixtures/merkle.golden.json`) pins the leaf hash and tree roots; see
-[CONTRIBUTING.md](CONTRIBUTING.md#merkle-golden-fixture) for the verified
-2026-09-10 cross-check against splitstream-core's Rust test suite.
+[CONTRIBUTING.md](CONTRIBUTING.md#regenerating-the-fixture) for how to regenerate
+the fixture on both the TypeScript and Rust sides in one commit, and for the
+verified 2026-09-10 cross-check against splitstream-core's Rust test suite.
 
 ## Contract interface (relay target)
 
