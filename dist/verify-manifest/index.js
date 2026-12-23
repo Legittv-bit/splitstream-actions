@@ -15419,6 +15419,10 @@ function hashSortedPair(a, b) {
  * entries may be in any order; the tree pins the order itself, so the root is
  * reproducible from the manifest alone.
  *
+ * Cost is O(n log n) with O(1) work per comparison: public keys are decoded
+ * exactly once, before the sort, never inside the comparator (a comparator
+ * that decodes re-verifies strkey checksums O(n log n) times).
+ *
  * Duplicate payout addresses are rejected: two leaves for one address would
  * make the address's leaf ambiguous (a claim could pick either amount), and the
  * contract credits a pull-payment balance per proof, not per address.
@@ -15428,10 +15432,12 @@ function buildMerkleRoot(entries) {
         throw new MerkleError('cannot build a Merkle tree from zero leaves');
     }
     const sorted = entries
-        .map((entry) => ({
-        entry,
-        key: Buffer.from(StrKey.decodeEd25519PublicKey(entry.stellar)),
-    }))
+        .map((entry) => {
+        if (!StrKey.isValidEd25519PublicKey(entry.stellar)) {
+            throw new MerkleError(`invalid stellar public key: '${entry.stellar}'`);
+        }
+        return { entry, key: Buffer.from(StrKey.decodeEd25519PublicKey(entry.stellar)) };
+    })
         .sort((a, b) => Buffer.compare(a.key, b.key));
     for (let i = 1; i < sorted.length; i += 1) {
         if (sorted[i].key.equals(sorted[i - 1].key)) {
@@ -15439,19 +15445,29 @@ function buildMerkleRoot(entries) {
                 `each contributor must have a unique payout address`);
         }
     }
-    let level = sorted.map(({ entry }) => leafHash(entry.stellar, entry.amount));
+    let hashCount = 0;
+    let level = sorted.map(({ entry }) => {
+        hashCount += 1;
+        return leafHash(entry.stellar, entry.amount);
+    });
     const levels = [level];
     while (level.length > 1) {
         const next = [];
         for (let i = 0; i < level.length; i += 2) {
             const left = level[i];
             const right = level[i + 1];
-            next.push(right === undefined ? left : hashSortedPair(left, right));
+            if (right === undefined) {
+                next.push(left); // odd node promoted — no hash
+            }
+            else {
+                hashCount += 1;
+                next.push(hashSortedPair(left, right));
+            }
         }
         level = next;
         levels.push(level);
     }
-    return { root: level[0], leaves: levels[0], levels };
+    return { root: level[0], leaves: levels[0], levels, hashCount };
 }
 /**
  * Extracts the bottom-up sorted-pair Merkle proof (sibling hashes) for a

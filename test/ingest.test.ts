@@ -4,6 +4,7 @@ import {
   extractClosingIssueRefs,
   findMergedPullRequests,
   ingestCycle,
+  isRevertPullRequest,
   type Octokit,
 } from '../src/ingest.js';
 import type { RepoRef } from '../schemas/splitstream.schema.js';
@@ -324,6 +325,69 @@ describe('findMergedPullRequests (cycle window)', () => {
       '2026-08-01T00:00:00Z',
     );
     expect(result.prs.map((p) => p.number)).toEqual([11, 10]);
+  });
+});
+
+describe('isRevertPullRequest', () => {
+  it("detects GitHub's Revert button (title `Revert \"…\"` + git revert body)", () => {
+    expect(
+      isRevertPullRequest({
+        title: 'Revert "Add feature X"',
+        body: 'This reverts commit 0123abc, reversing changes made to 456def.',
+      }),
+    ).toBe(true);
+  });
+
+  it('detects a git revert body under a custom title', () => {
+    expect(
+      isRevertPullRequest({ title: 'Undo the feature again', body: 'This reverts commit deadbeef.' }),
+    ).toBe(true);
+  });
+
+  it('does not flag ordinary PRs', () => {
+    expect(isRevertPullRequest({ title: 'Add feature X', body: 'Closes #1' })).toBe(false);
+    // "Revert" as a word but not a revert-shaped title, and no revert body.
+    expect(isRevertPullRequest({ title: 'Revert plan for v2 (we keep v1)', body: 'Refs #3' })).toBe(
+      false,
+    );
+  });
+
+  it('handles a null body', () => {
+    expect(isRevertPullRequest({ title: 'Revert "Add feature X"', body: null })).toBe(true);
+    expect(isRevertPullRequest({ title: 'Add feature X', body: null })).toBe(false);
+  });
+});
+
+describe('ingestCycle revert reporting', () => {
+  it('lists merged reverts without altering contributions', async () => {
+    const octokit = stubOctokit({
+      'acme/app': [
+        pr(1, '2026-08-05T00:00:00Z'), // body: 'Closes #1'
+        {
+          ...pr(2, '2026-08-06T00:00:00Z'),
+          title: 'Revert "PR 1"',
+          body: 'This reverts commit abc123.',
+        },
+      ],
+    });
+    const cycle = await ingestCycle(octokit, REPOS, '2026-08-01T00:00:00Z');
+    expect(cycle.revertedPrs).toEqual([
+      { owner: 'acme', repo: 'app', number: 2, author: 'octocat', title: 'Revert "PR 1"' },
+    ]);
+    // The revert's body carries no closing keyword, so contributions are
+    // untouched — reporting is the only effect of a detected revert.
+    expect(cycle.contributions.map((c) => c.prNumber)).toEqual([1]);
+    expect(cycle.mergedPrCount).toBe(2);
+  });
+
+  it('returns an empty revertedPrs list when nothing was reverted', async () => {
+    const cycle = await ingestCycle(
+      stubOctokit({ 'acme/app': [pr(1, '2026-08-05T00:00:00Z')] }),
+      REPOS,
+      '2026-08-01T00:00:00Z',
+    );
+    expect(cycle.revertedPrs).toEqual([]);
+    expect(cycle.contributions).toHaveLength(1);
   });
 });
 

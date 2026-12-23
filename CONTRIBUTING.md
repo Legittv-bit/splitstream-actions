@@ -30,6 +30,23 @@ test: end-to-end testnet relay integration test (gated)
 docs: add README, CONTRIBUTING, SECURITY
 ```
 
+## Contribution tracking
+
+The cycle-close Action credits contributions by scanning the **body** of each
+merged PR for GitHub closing keywords (`src/ingest.ts`). For a PR to be
+counted:
+
+- Put the closing keyword directly in the **PR description** — comments and
+  commit messages are not scanned.
+- Use a recognized keyword: `close`, `closes`, `closed`, `fix`, `fixes`,
+  `fixed`, `resolve`, `resolves`, or `resolved`, followed by the issue number —
+  e.g. `Closes #121`. The issue closes automatically when the PR merges.
+- Reference issues in the same repository (`#123` or `/issues/123`):
+  `owner/repo#123` cross-repository references are not counted.
+- Keywords inside code blocks, blockquotes, or HTML comments are ignored.
+- Do not add references by editing the description after merge — post-merge
+  body edits are detected and flagged for manual verification before payout.
+
 ## Non-negotiables checklist
 
 - [ ] Merkle leaf hashing verified byte-identical to splitstream-core via the
@@ -59,6 +76,7 @@ src/manifest.ts              floor payout formula + dust remainder + manifest
 src/merkle.ts                leaf XDR hashing, sorted-pair tree, proof gen + verify
 src/relay.ts                 Soroban RPC: cycle query, build/sign/submit/confirm
 schemas/splitstream.schema.ts  zod schema (exported for reuse/tests)
+schemas/distribution-manifest.schema.json  JSON Schema for distribution manifests
 Cargo.toml                   Rust workspace root (contract build profile)
 contracts/vault/src/         Soroban vault: lib, storage, merkle, claims, errors
 contracts/vault/src/test.rs  Rust tests incl. the shared golden Merkle fixture
@@ -71,6 +89,10 @@ npm run typecheck   # strict TS, no implicit any
 npm test            # vitest — unit tests always run
 npm run build       # ncc bundles dist/index.js and dist/scan/index.js
 npm run scan        # malware scan of the checkout — CI runs this on every PR
+npm run scan -- --history            # also scan every line ever added in git history
+npm run scan -- --history=main..HEAD # limit the history scan to a revision range
+npm run scan -- --sarif scan.sarif   # write findings as SARIF 2.1.0 for GitHub code scanning
+npm run scan -- --format json   # same scan, findings as a JSON report on stdout
 
 cargo test --workspace   # contract unit tests (incl. cross-language Merkle golden)
 cargo fmt --all -- --check

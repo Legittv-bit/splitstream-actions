@@ -111,6 +111,13 @@ tracked repos, inside the cycle window.** That is the whole rule.
   (`unregistered_contributors` — a sorted JSON array of `{ github, issues,
   repos[] }`) and added to the job summary, alongside the existing warning
   logs.
+- **A revert PR never un-counts.** If a merged PR's work is later reverted, the
+  issues it closed stay counted — counts record close events inside the window,
+  a revert does not reopen the issue, and cycles are already settled in git
+  history and on-chain. Reverts are detected and warned about in the run log so
+  the decision stays visible; corrections belong to a later cycle, not to the
+  math of a computed one (see
+  [how-it-works.md](docs/how-it-works.md#revert-prs)).
 
 The formula, applied in BigInt, never JS number:
 
@@ -132,7 +139,9 @@ GITHUB_TOKEN / ORACLE_SECRET ┘                                                
 
 0. **Malware scan** — unless `malware_scan: false`, static-scans the checkout
    for leaked keys, download-and-run shell lines, reverse shells, cryptominers,
-   obfuscated `eval`, remote code loading, and Unicode bidi-control characters.
+   obfuscated `eval`, remote code loading, Unicode bidi-control characters,
+   `.npmrc` registry overrides pointing at unknown hosts, and long
+   high-entropy strings that look like credentials.
    High/critical findings fail the run; low/medium ones are warnings.
 1. **Registry** — loads and zod-validates `.github/splitstream.yml`. Any
    malformed strkey, duplicate handle, empty repo list, or missing
@@ -174,9 +183,14 @@ GITHUB_TOKEN / ORACLE_SECRET ┘                                                
    submits via Soroban RPC, **polls until the transaction lands**, and fails the
    run if it doesn't. Before any RPC call, the configured secret is asserted to
    resolve to the registry's `oracleAccount` — a mismatch fails loudly instead of
-      relaying from the wrong identity. The tx hash + ledger are written to the job
+      relaying from the wrong identity. Before signing, the ScVal bytes in the
+   transaction envelope are pinned byte-for-byte against the Merkle root
+   buffer, and the total fee must fit under the `max_fee` input (default
+   10,000,000 stroops = 1 XLM) so a fee spike cannot drain the oracle account.
+   The tx hash + ledger are written to the job
    summary. An optional `FEE_BUMP_SECRET_KEY` wraps the tx in a fee bump when
-   the relay account's own balance is a concern. Once the transaction lands, the
+   the relay account's own balance is a concern — the bump's outer fee is
+   capped by `max_fee` too. Once the transaction lands, the
    action reads `get_cycle_info(cycleId)` back and fails unless the stored root
    and `total_amount` are exactly what it submitted — a `SUCCESS` status alone
    does not prove the right vault stored the right root.
@@ -299,11 +313,40 @@ per-cycle configuration comes from repo variables:
 
 The workflow commits the generated manifest (`manifests/cycle-<id>.json`) as the
 audit trail and pushes it — the on-chain root must always be reproducible from
-git history. Manual runs can pass `dry_run: true` to self-test without touching
-the chain. Each run also uploads its generated manifest as an artifact for 90
+git history. Cycle 0 has no previous manifest, so it must be seeded manually and
+can be backfilled from the run artifact; see
+[Backfilling the cycle 0 manifest](docs/cycle-0-manifest-backfill.md). Manual
+runs can pass `dry_run: true` to self-test without touching the chain. Each run also uploads its generated manifest as an artifact for 90
 days. A dry run dispatched from an open PR's exact head commit posts or updates a
 comment with the computed cycle id, Merkle root, and dust remainder. The
 `malware_scan` dispatch input can be disabled only for a reviewed false positive.
+Prefer an [inline suppression](#suppressing-a-reviewed-scanner-finding) for a
+single reviewed line; it keeps the rest of the scan in force.
+
+### Suppressing a reviewed scanner finding
+
+A reviewed line can waive exactly one scanner rule with a comment that says why
+it is safe, either on the line itself or on the line directly above it:
+
+```js
+const render = compile(tpl); // splitstream-scan-ignore new-function -- template is a build-time literal
+```
+
+```sh
+# splitstream-scan-ignore-next-line download-and-run -- pinned installer, checksum verified below
+./fetch-and-install.sh
+```
+
+Any comment style works (`//`, `#`, `/* ... */`, `<!-- ... -->`). The rule id
+is the one shown in the finding (for example `new-function` or
+`high-entropy-string`), one per comment; other rules on the same line still
+fire. `.npmrc` registry findings and the scan-limit/timeout notices cannot be
+suppressed. The reason after `--` is required and
+must be at least 10 characters. A suppressed finding is still reported as a
+non-blocking `suppressed` finding (severity low) carrying the waived rule and
+the reason, so reviewers see every waiver on the run page. A marker with no rule
+id, an unknown rule id, or a missing or too-short reason suppresses nothing and
+is itself reported as `invalid-suppression` (severity medium).
 
 ## Action inputs & outputs
 
@@ -315,13 +358,19 @@ See [`action.yml`](action.yml) for the full reference. Key inputs:
 | `cycle_id` | cycle 0 / dry runs | Cycle id for the manifest and relay; otherwise inferred from the committed `manifests/` audit trail (last cycle + 1). |
 | `since` | cycle 0 / dry runs | Cycle start boundary (ISO 8601); otherwise taken from the last committed manifest's `generatedAt`. |
 | `dry_run` | no | Compute manifest + Merkle root only; skip queries and relay. |
+| `simulate_relay` | no | Relay dry-run: run against the chain, then simulate `post_cycle_root` and report success and the resource fee — never signed or submitted. Not combinable with `dry_run`. |
 | `config_path` | no | Path to the registry (default `.github/splitstream.yml`). |
 | `rpc_url` | no | Soroban RPC override; defaults from `network`. |
 | `manifest_dir` | no | Manifest output dir (default `manifests`). |
 | `malware_scan` | no | Scan the checkout for malware indicators before building the manifest and fail on high/critical findings (default `true`). |
+| `malware_scan_severity_threshold` | no | Lowest severity that fails the scan: `low`, `medium`, `high` (default), or `critical`. Set `medium` to make medium findings block the run instead of only warning. Invalid values fail the run. |
+| `max_fee` | no | Maximum total fee (stroops) the relay may pay for `post_cycle_root`, including a fee-bump outer fee; the run fails before signing above the cap (default `10000000` = 1 XLM). |
 | `exclude_authors` | no | Optional comma-separated list of GitHub handles whose merged PRs are excluded from issue counts and the payout denominator (e.g. maintainer cleanup PRs). |
 
-Outputs: `cycle_id`, `manifest_path`, `merkle_root`, `dust_remainder`, `dry_run`, `unregistered_contributors`.
+Outputs: `cycle_id`, `manifest_path`, `merkle_root`, `dust_remainder`, `dry_run`
+(`true` whenever nothing was posted on-chain), `relay_simulated`,
+`simulated_resource_fee` (only with `simulate_relay`), and
+`unregistered_contributors`.
 
 ### Secrets / environment
 
@@ -358,6 +407,9 @@ The action is the **producer** of this format; [splitstream-sdk-cli] consumes it
   "merkleRoot": "hex-encoded-32-byte-root"
 }
 ```
+
+The machine-readable JSON Schema for this format is
+[`schemas/distribution-manifest.schema.json`](schemas/distribution-manifest.schema.json).
 
 All amounts are decimal strings (stroops). `totalIssuesClosed` is the sum of
 `entries[].issuesClosed` — the payout denominator. `dustRemainder` is always

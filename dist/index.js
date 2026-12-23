@@ -86611,6 +86611,11 @@ function includes(array, value) {
 /************************************************************************/
 var __webpack_exports__ = {};
 
+// EXPORTS
+__nccwpck_require__.d(__webpack_exports__, {
+  G: () => (/* binding */ deduplicateWarnings)
+});
+
 ;// CONCATENATED MODULE: external "os"
 const external_os_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("os");
 ;// CONCATENATED MODULE: ./node_modules/@actions/core/lib/utils.js
@@ -103971,6 +103976,19 @@ function extractClosingIssueRefs(body) {
     }
     return [...refs];
 }
+/**
+ * Best-effort detection of a revert PR: GitHub's Revert button produces the
+ * title `Revert "<original title>"` with the body `This reverts commit <sha>`,
+ * and `git revert` produces the same body line. A PR that matches is reported
+ * (never netted — see the revert policy in `src/counts.ts`).
+ */
+const REVERT_TITLE_RE = /^revert\s+"/i;
+const REVERT_BODY_RE = /\bthis reverts commit\b/i;
+function isRevertPullRequest(pr) {
+    if (REVERT_TITLE_RE.test(pr.title.trim()))
+        return true;
+    return pr.body !== null && REVERT_BODY_RE.test(pr.body);
+}
 async function findMergedPullRequests(octokit, repos, sinceIso) {
     const prs = [];
     const warnings = [];
@@ -103985,7 +104003,28 @@ async function findMergedPullRequests(octokit, repos, sinceIso) {
     if (Number.isNaN(sinceMs)) {
         throw new IngestError(`cycle window boundary is not a valid ISO 8601 timestamp: '${sinceIso}'`);
     }
-    for (const { owner, name: repo } of repos) {
+    for (const { owner: rawOwner, name: rawRepo } of repos) {
+        let owner = rawOwner;
+        let repo = rawRepo;
+        if (typeof octokit.rest.repos?.get === 'function') {
+            try {
+                const { data: repoData } = await octokit.rest.repos.get({ owner: rawOwner, repo: rawRepo });
+                if (repoData?.owner?.login && repoData?.name) {
+                    if (repoData.owner.login !== rawOwner || repoData.name !== rawRepo) {
+                        warnings.push(`repository ${rawOwner}/${rawRepo} moved to ${repoData.owner.login}/${repoData.name}; using canonical location`);
+                        owner = repoData.owner.login;
+                        repo = repoData.name;
+                    }
+                }
+            }
+            catch (err) {
+                const status = err?.status;
+                if (status === 404) {
+                    throw new IngestError(`repository ${rawOwner}/${rawRepo} was not found (deleted or transferred without redirect)`, { cause: err });
+                }
+                throw new IngestError(`failed to resolve repository ${rawOwner}/${rawRepo}: ${describeError(err)}`, { cause: err });
+            }
+        }
         // GitHub's list endpoint cannot filter by merged_at, so narrow the crawl
         // by ordering: sort by updated_at descending and stop paging once a whole
         // page was last updated before the window. That is safe because merging
@@ -103993,30 +104032,78 @@ async function findMergedPullRequests(octokit, repos, sinceIso) {
         // window cannot appear on a page where every updated_at predates it. The
         // exact merged_at >= since filter below still decides inclusion.
         const results = [];
-        try {
-            for (let page = 1;; page++) {
-                const { data } = await octokit.rest.pulls.list({
-                    owner,
-                    repo,
-                    state: 'closed',
-                    sort: 'updated',
-                    direction: 'desc',
-                    per_page: 100,
-                    page,
-                });
-                results.push(...data);
-                if (data.length < 100)
-                    break;
-                const pagePredatesWindow = data.every((pr) => {
-                    const updatedMs = Date.parse(pr.updated_at);
-                    return !Number.isNaN(updatedMs) && updatedMs < sinceMs;
-                });
-                if (pagePredatesWindow)
-                    break;
+        if (typeof octokit.graphql === 'function') {
+            const query = `
+        query($q: String!, $cursor: String) {
+          search(query: $q, type: ISSUE, first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on PullRequest {
+                number
+                title
+                body
+                mergedAt
+                updatedAt
+                author { login }
+              }
+            }
+          }
+        }
+      `;
+            try {
+                let cursor = null;
+                for (;;) {
+                    const res = await octokit.graphql(query, {
+                        q: `repo:${owner}/${repo} is:pr is:merged merged:>=${sinceIso}`,
+                        cursor,
+                    });
+                    for (const node of res.search.nodes) {
+                        if (!node || typeof node.number !== 'number')
+                            continue;
+                        results.push({
+                            number: node.number,
+                            title: node.title,
+                            body: node.body ?? null,
+                            merged_at: node.mergedAt,
+                            updated_at: node.updatedAt,
+                            user: node.author ? { login: node.author.login } : null,
+                        });
+                    }
+                    if (!res.search.pageInfo.hasNextPage || !res.search.pageInfo.endCursor)
+                        break;
+                    cursor = res.search.pageInfo.endCursor;
+                }
+            }
+            catch (err) {
+                throw new IngestError(`failed to search merged PRs via GraphQL for ${owner}/${repo}: ${describeError(err)}`, { cause: err });
             }
         }
-        catch (err) {
-            throw new IngestError(`failed to list closed PRs for ${owner}/${repo}: ${describeError(err)}`, { cause: err });
+        else {
+            try {
+                for (let page = 1;; page++) {
+                    const { data } = await octokit.rest.pulls.list({
+                        owner,
+                        repo,
+                        state: 'closed',
+                        sort: 'updated',
+                        direction: 'desc',
+                        per_page: 100,
+                        page,
+                    });
+                    results.push(...data);
+                    if (data.length < 100)
+                        break;
+                    const pagePredatesWindow = data.every((pr) => {
+                        const updatedMs = Date.parse(pr.updated_at);
+                        return !Number.isNaN(updatedMs) && updatedMs < sinceMs;
+                    });
+                    if (pagePredatesWindow)
+                        break;
+                }
+            }
+            catch (err) {
+                throw new IngestError(`failed to list closed PRs for ${owner}/${repo}: ${describeError(err)}`, { cause: err });
+            }
         }
         for (const pr of results) {
             if (pr.merged_at === null)
@@ -104077,7 +104164,17 @@ async function findMergedPullRequests(octokit, repos, sinceIso) {
 async function ingestCycle(octokit, repos, sinceIso) {
     const { prs, warnings } = await findMergedPullRequests(octokit, repos, sinceIso);
     const contributions = [];
+    const revertedPrs = [];
     for (const pr of prs) {
+        if (isRevertPullRequest(pr)) {
+            revertedPrs.push({
+                owner: pr.owner,
+                repo: pr.repo,
+                number: pr.number,
+                author: pr.author,
+                title: pr.title,
+            });
+        }
         const refs = extractClosingIssueRefs(pr.body);
         for (const issueNumber of refs) {
             contributions.push({
@@ -104090,7 +104187,7 @@ async function ingestCycle(octokit, repos, sinceIso) {
             });
         }
     }
-    return { contributions, mergedPrCount: prs.length, warnings };
+    return { contributions, mergedPrCount: prs.length, revertedPrs, warnings };
 }
 
 ;// CONCATENATED MODULE: ./src/counts.ts
@@ -104275,6 +104372,10 @@ function hashSortedPair(a, b) {
  * entries may be in any order; the tree pins the order itself, so the root is
  * reproducible from the manifest alone.
  *
+ * Cost is O(n log n) with O(1) work per comparison: public keys are decoded
+ * exactly once, before the sort, never inside the comparator (a comparator
+ * that decodes re-verifies strkey checksums O(n log n) times).
+ *
  * Duplicate payout addresses are rejected: two leaves for one address would
  * make the address's leaf ambiguous (a claim could pick either amount), and the
  * contract credits a pull-payment balance per proof, not per address.
@@ -104284,10 +104385,12 @@ function merkle_buildMerkleRoot(entries) {
         throw new merkle_MerkleError('cannot build a Merkle tree from zero leaves');
     }
     const sorted = entries
-        .map((entry) => ({
-        entry,
-        key: Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(entry.stellar)),
-    }))
+        .map((entry) => {
+        if (!strkey/* StrKey */.L8.isValidEd25519PublicKey(entry.stellar)) {
+            throw new merkle_MerkleError(`invalid stellar public key: '${entry.stellar}'`);
+        }
+        return { entry, key: Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(entry.stellar)) };
+    })
         .sort((a, b) => Buffer.compare(a.key, b.key));
     for (let i = 1; i < sorted.length; i += 1) {
         if (sorted[i].key.equals(sorted[i - 1].key)) {
@@ -104295,19 +104398,29 @@ function merkle_buildMerkleRoot(entries) {
                 `each contributor must have a unique payout address`);
         }
     }
-    let level = sorted.map(({ entry }) => leafHash(entry.stellar, entry.amount));
+    let hashCount = 0;
+    let level = sorted.map(({ entry }) => {
+        hashCount += 1;
+        return leafHash(entry.stellar, entry.amount);
+    });
     const levels = [level];
     while (level.length > 1) {
         const next = [];
         for (let i = 0; i < level.length; i += 2) {
             const left = level[i];
             const right = level[i + 1];
-            next.push(right === undefined ? left : hashSortedPair(left, right));
+            if (right === undefined) {
+                next.push(left); // odd node promoted — no hash
+            }
+            else {
+                hashCount += 1;
+                next.push(hashSortedPair(left, right));
+            }
         }
         level = next;
         levels.push(level);
     }
-    return { root: level[0], leaves: levels[0], levels };
+    return { root: level[0], leaves: levels[0], levels, hashCount };
 }
 /**
  * Extracts the bottom-up sorted-pair Merkle proof (sibling hashes) for a
@@ -104878,12 +104991,12 @@ function writeManifestFile(opts) {
 var rpc_server = __nccwpck_require__(9812);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/contract.js
 var contract = __nccwpck_require__(453);
+// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/transaction-envelope.js
+var transaction_envelope = __nccwpck_require__(9675);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/numbers/index.js
 var numbers = __nccwpck_require__(8370);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/transaction_builder.js + 9 modules
 var transaction_builder = __nccwpck_require__(1738);
-// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/scval.js + 1 modules
-var scval = __nccwpck_require__(6519);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/rpc/api.js
 var api = __nccwpck_require__(2361);
 ;// CONCATENATED MODULE: ./src/relay.ts
@@ -104906,6 +105019,10 @@ var api = __nccwpck_require__(2361);
  *
  *   post_cycle_root(cycle_id: u64, root: Bytes(32), total_amount: i128)
  *
+ * `simulateCycleRoot` is the dry-run counterpart of `relayCycleRoot`: it runs
+ * the same checks and builds the same `post_cycle_root` transaction, but only
+ * simulates it (reporting success and the resource fee) and never submits.
+ *
  * The contract CANNOT enumerate posted cycles (there is no "latest cycle"
  * call), so the window for the next cycle is derived from this repo's own
  * committed audit trail (manifests/cycle-<id>.json) — see
@@ -104921,6 +105038,13 @@ class RelayError extends Error {
         this.name = 'RelayError';
     }
 }
+/**
+ * Default ceiling on the total stroops one relay may pay: 1 XLM. A fee spike
+ * (a Soroban resource-fee estimate that suddenly balloons) must never be able
+ * to drain the oracle account — anything above this is refused before a
+ * signature is produced, unless the operator raises `max_fee` explicitly.
+ */
+const DEFAULT_MAX_FEE = 10000000n;
 /**
  * Resolves the Soroban RPC endpoint. An explicit `rpc_url` input always wins
  * over the per-network registry default.
@@ -104972,6 +105096,52 @@ function scvU64(value) {
         throw new RelayError(`invalid u64 value: ${value}`);
     }
     return sc_val/* ScVal */.wq.scvU64(asBigInt);
+}
+/**
+ * Pins the ScVal bytes that will reach the contract against the Merkle root
+ * buffer.
+ *
+ * The transaction is serialized, re-parsed from XDR (the exact bytes that get
+ * signed and submitted), and walked to the `post_cycle_root` invocation; its
+ * `root` argument must be ScVal Bytes whose value is byte-for-byte the buffer
+ * this run computed. Anything else — an SDK encoding change, an argument
+ * reorder, a wrong buffer handed to `vault.call` — throws {@link RelayError}
+ * before a signature is ever produced. This is the assertion that "we relayed
+ * the root we computed" holds at the byte level, not just by construction.
+ */
+function assertRootArgPinned(tx, root) {
+    if (root.length !== 32) {
+        throw new RelayError(`merkle root must be exactly 32 bytes, got ${root.length}`);
+    }
+    const envelope = transaction_envelope/* TransactionEnvelope */.BB.fromXdr(tx.toEnvelope().toXdr());
+    if (envelope.type !== 'envelopeTypeTx') {
+        throw new RelayError(`expected a v1 transaction envelope, got '${envelope.type}'`);
+    }
+    const operations = envelope.value.tx.operations;
+    if (operations.length !== 1) {
+        throw new RelayError(`expected exactly one operation, got ${operations.length}`);
+    }
+    const body = operations[0].body;
+    if (body.type !== 'invokeHostFunction') {
+        throw new RelayError(`expected an invokeHostFunction operation, got '${body.type}'`);
+    }
+    const hostFunction = body.invokeHostFunctionOp.hostFunction;
+    if (hostFunction.type !== 'hostFunctionTypeInvokeContract') {
+        throw new RelayError(`expected a contract invocation, got '${hostFunction.type}'`);
+    }
+    const args = hostFunction.invokeContract.args;
+    const rootArg = args[1];
+    if (rootArg === undefined) {
+        throw new RelayError(`post_cycle_root invocation carries ${args.length} argument(s); the root argument is missing`);
+    }
+    if (rootArg.type !== 'scvBytes') {
+        throw new RelayError(`post_cycle_root root argument must be ScVal Bytes, got '${rootArg.type}'`);
+    }
+    const pinned = Buffer.from(rootArg.bytes.value);
+    if (pinned.length !== 32 || !pinned.equals(root)) {
+        throw new RelayError(`post_cycle_root root argument (${pinned.length} bytes, ${pinned.toString('hex')}) does not ` +
+            `match the Merkle root buffer (${root.length} bytes, ${root.toString('hex')}); refusing to sign`);
+    }
 }
 /**
  * Parses `get_cycle_info`'s return value. Returns `null` when the contract
@@ -105044,13 +105214,7 @@ function parseCycleInfo(retval) {
  * guess when the chain is unreachable.
  */
 async function queryCycleInfo(server, vault, sourcePubkey, networkPassphrase, cycleId) {
-    let account;
-    try {
-        account = await server.getAccount(sourcePubkey);
-    }
-    catch (err) {
-        throw new RelayError(`cannot load relay account ${sourcePubkey} from Soroban RPC: ${describeRelayError(err)}`, { cause: err });
-    }
+    const account = await loadRelayAccount(server, sourcePubkey, networkPassphrase);
     const tx = new transaction_builder/* TransactionBuilder */.Qc(account, { fee: transaction_builder/* BASE_FEE */.hJ, networkPassphrase })
         .addOperation(vault.call('get_cycle_info', scvU64(cycleId)))
         .setTimeout(transaction_builder/* TimeoutInfinite */.KU)
@@ -105065,10 +105229,12 @@ async function queryCycleInfo(server, vault, sourcePubkey, networkPassphrase, cy
     if ('error' in simulation) {
         throw new RelayError(`get_cycle_info simulation failed: ${simulation.error}`);
     }
+    // A successful invocation always carries a return value — Option::None is
+    // an explicit ScVal void. A missing one is not "no cycle": it is a reply we
+    // cannot interpret, so fail loudly instead of guessing.
     const retval = simulation.result?.retval;
     if (retval === undefined) {
-        core_warning('get_cycle_info simulation produced no return value; assuming no previous cycle');
-        return null;
+        throw new RelayError(`get_cycle_info(${cycleId}) simulation returned no value; refusing to guess the cycle state`);
     }
     return parseCycleInfo(retval);
 }
@@ -105164,36 +105330,24 @@ function assertTransactionSource(tx, expectedSource) {
  * public key is asserted to match the registry's `oracleAccount` — relaying
  * from the wrong identity means either the wrong secret was configured or the
  * registry is stale, and either way the on-chain post would be signed by an
- * unauthorized account. An optional `feeBumpKeypair` (FEE_BUMP_SECRET_KEY)
- * wraps the transaction in a fee bump when the relay account's own balance is
- * a concern. Fails loudly unless the transaction lands with status SUCCESS —
- * polling, not fire-and-forget.
+ * unauthorized account. The root ScVal in the built transaction is pinned
+ * byte-for-byte against the Merkle root buffer ({@link assertRootArgPinned})
+ * before signing, and the total fee the transaction will cost is capped at
+ * `maxFee` (default {@link DEFAULT_MAX_FEE}) so a fee spike cannot drain the
+ * oracle — or the fee-bump account — beyond what the operator allowed. An
+ * optional `feeBumpKeypair` (FEE_BUMP_SECRET_KEY) wraps the transaction in a
+ * fee bump when the relay account's own balance is a concern. Fails loudly
+ * unless the transaction lands with status SUCCESS — polling, not
+ * fire-and-forget.
  */
 async function relayCycleRoot(opts) {
-    const { server, vault, keypair, expectedOracleAccount, networkPassphrase, cycleId, root, totalAmount, } = opts;
-    if (root.length !== 32) {
-        throw new RelayError(`merkle root must be exactly 32 bytes, got ${root.length}`);
+    const { server, vault, keypair, networkPassphrase, cycleId, root, totalAmount } = opts;
+    const maxFee = opts.maxFee ?? DEFAULT_MAX_FEE;
+    if (maxFee <= 0n) {
+        throw new RelayError(`max_fee must be a positive number of stroops, got ${maxFee}`);
     }
-    // Oracle self-verification — before any RPC call. A mismatch means the
-    // configured ORACLE_SECRET_KEY does not belong to the registered oracle
-    // account; relaying anyway would post a root the contract's oracle-gate
-    // would reject (or, worse, sign with an unintended identity). Fail loudly.
+    const tx = await buildPostCycleRootTx(opts);
     const actualOracle = keypair.publicKey();
-    if (actualOracle !== expectedOracleAccount) {
-        throw new RelayError(`oracle identity mismatch: ORACLE_SECRET_KEY resolves to ${actualOracle}, ` +
-            `but the registry's oracleAccount is ${expectedOracleAccount}; refusing to relay`);
-    }
-    let account;
-    try {
-        account = await server.getAccount(keypair.publicKey());
-    }
-    catch (err) {
-        throw new RelayError(`cannot load relay account ${keypair.publicKey()} from Soroban RPC (is it funded?): ${describeRelayError(err)}`, { cause: err });
-    }
-    const tx = new transaction_builder/* TransactionBuilder */.Qc(account, { fee: transaction_builder/* BASE_FEE */.hJ, networkPassphrase })
-        .addOperation(vault.call('post_cycle_root', scvU64(cycleId), (0,scval/* nativeToScVal */.o5)(root), scvI128(totalAmount)))
-        .setTimeout(transaction_builder/* TimeoutInfinite */.KU)
-        .build();
     assertTransactionSource(tx, actualOracle);
     let prepared;
     try {
@@ -105206,13 +105360,31 @@ async function relayCycleRoot(opts) {
     if (footprintSummary !== null) {
         info(`post_cycle_root simulation footprint: ${footprintSummary}`);
     }
+    // Fee cap — checked before anything is signed. prepareTransaction folds the
+    // simulated resource fee into the transaction's total fee, so a fee spike
+    // shows up here; without the cap it would be paid silently by the oracle.
+    const preparedFee = BigInt(prepared.fee);
+    if (preparedFee > maxFee) {
+        throw new RelayError(`post_cycle_root would cost ${preparedFee} stroops, above the configured maximum of ` +
+            `${maxFee} stroops; refusing to relay (raise the max_fee input to allow a higher fee)`);
+    }
     assertTransactionSource(prepared, actualOracle);
+    // Pin the ScVal bytes against the root buffer on the exact envelope that is
+    // about to be signed — not on the arguments we believe we passed.
+    assertRootArgPinned(prepared, root);
     prepared.sign(keypair);
     const feeBump = opts.feeBumpKeypair;
-    const toSubmit = feeBump === undefined
-        ? prepared
-        : transaction_builder/* TransactionBuilder */.Qc.buildFeeBumpTransaction(feeBump, transaction_builder/* BASE_FEE */.hJ, prepared, networkPassphrase);
+    let toSubmit = prepared;
     if (feeBump !== undefined) {
+        // Wrap with the SDK's fee-bump builder so the outer envelope carries a
+        // proper fee-bump envelope (fee source + outer fee), charged to the
+        // fee-bump account rather than the oracle.
+        toSubmit = transaction_builder/* TransactionBuilder */.Qc.buildFeeBumpTransaction(feeBump, String(transaction_builder/* BASE_FEE */.hJ), prepared, networkPassphrase);
+        const bumpFee = BigInt(toSubmit.fee);
+        if (bumpFee > maxFee) {
+            throw new RelayError(`fee-bump transaction would cost ${bumpFee} stroops, above the configured maximum of ` +
+                `${maxFee} stroops; refusing to relay (raise the max_fee input to allow a higher fee)`);
+        }
         toSubmit.sign(feeBump);
     }
     let sent;
@@ -105254,13 +105426,134 @@ async function relayCycleRoot(opts) {
         `(posted_at=${onChain.postedAt}, claims_started=${onChain.claimsStarted})`);
     return { hash: sent.hash, status: confirmed.status, ledger: confirmed.ledger };
 }
+/**
+ * Dry-run counterpart of {@link relayCycleRoot}: runs the same oracle
+ * self-verification, loads the same relay account and builds the same
+ * `post_cycle_root(cycle_id, root, total_amount)` transaction — then only
+ * simulates it. Nothing is signed or submitted, so no root is posted on-chain.
+ *
+ * Returns the simulated resource fee so operators can see what a real relay
+ * would cost. Throws {@link RelayError} if the simulation fails (e.g. the
+ * contract would reject the call — a re-post, a non-increasing cycle id, a
+ * wrong oracle) or needs archived state restored first: a simulation that
+ * would not submit cleanly is never reported as a success.
+ */
+async function simulateCycleRoot(opts) {
+    const tx = await buildPostCycleRootTx(opts);
+    let simulation;
+    try {
+        simulation = await opts.server.simulateTransaction(tx);
+    }
+    catch (err) {
+        throw new RelayError(`post_cycle_root simulation failed: ${describeRelayError(err)}`, { cause: err });
+    }
+    if (api/* Api */.j.isSimulationError(simulation)) {
+        throw new RelayError(`post_cycle_root simulation failed: ${simulation.error}; a real relay would be rejected`);
+    }
+    if (api/* Api */.j.isSimulationRestore(simulation)) {
+        throw new RelayError(`post_cycle_root simulation needs archived ledger entries restored first ` +
+            `(restore resource fee ${simulation.restorePreamble.minResourceFee} stroops); ` +
+            `restore the vault's state before relaying`);
+    }
+    const minResourceFee = simulation.minResourceFee;
+    if (!/^\d+$/.test(minResourceFee)) {
+        throw new RelayError(`post_cycle_root simulation returned an unusable resource fee: '${minResourceFee}'`);
+    }
+    return {
+        minResourceFee,
+        estimatedFee: (BigInt(transaction_builder/* BASE_FEE */.hJ) + BigInt(minResourceFee)).toString(),
+        latestLedger: simulation.latestLedger,
+    };
+}
+/**
+ * Validates the inputs, verifies the oracle identity (before any RPC call),
+ * loads the relay account and builds the unsigned `post_cycle_root`
+ * transaction. Shared by the real relay and the dry-run simulation so both
+ * exercise exactly the same transaction.
+ */
+async function buildPostCycleRootTx(opts) {
+    const { server, vault, keypair, expectedOracleAccount, networkPassphrase, cycleId, root, totalAmount } = opts;
+    if (root.length !== 32) {
+        throw new RelayError(`merkle root must be exactly 32 bytes, got ${root.length}`);
+    }
+    // Oracle self-verification — before any RPC call. A mismatch means the
+    // configured ORACLE_SECRET_KEY does not belong to the registered oracle
+    // account; relaying anyway would post a root the contract's oracle-gate
+    // would reject (or, worse, sign with an unintended identity). Fail loudly.
+    const actualOracle = keypair.publicKey();
+    if (actualOracle !== expectedOracleAccount) {
+        throw new RelayError(`oracle identity mismatch: ORACLE_SECRET_KEY resolves to ${actualOracle}, ` +
+            `but the registry's oracleAccount is ${expectedOracleAccount}; refusing to relay`);
+    }
+    const account = await loadRelayAccount(server, actualOracle, networkPassphrase);
+    return new transaction_builder/* TransactionBuilder */.Qc(account, { fee: transaction_builder/* BASE_FEE */.hJ, networkPassphrase })
+        .addOperation(vault.call('post_cycle_root', scvU64(cycleId), 
+    // Explicit Bytes(32) — the same value assertRootArgPinned() re-reads
+    // from the envelope before relayCycleRoot() signs it.
+    sc_val/* ScVal */.wq.scvBytes(root), scvI128(totalAmount)))
+        .setTimeout(transaction_builder/* TimeoutInfinite */.KU)
+        .build();
+}
+/**
+ * Loads the relay account's sequence number. An account that does not exist
+ * on the ledger is the classic "oracle account was never funded" setup
+ * mistake: the SDK reports it as an opaque `Account not found: G...`, so it is
+ * translated into a message that says what to do about it.
+ */
+async function loadRelayAccount(server, pubkey, networkPassphrase) {
+    try {
+        return await server.getAccount(pubkey);
+    }
+    catch (err) {
+        if (isAccountNotFound(err)) {
+            const network = describeNetwork(networkPassphrase);
+            const friendbot = networkPassphrase === Networks.TESTNET
+                ? ` (testnet: https://friendbot.stellar.org/?addr=${pubkey})`
+                : '';
+            throw new RelayError(`relay account ${pubkey} does not exist on ${network}: fund it with XLM${friendbot} ` +
+                `so it can pay transaction fees, then re-run`, { cause: err });
+        }
+        throw new RelayError(`cannot load relay account ${pubkey} from Soroban RPC: ${describeRelayError(err)}`, { cause: err });
+    }
+}
+function isAccountNotFound(err) {
+    return /account not found/i.test(describeRelayError(err));
+}
+function describeNetwork(networkPassphrase) {
+    if (networkPassphrase === Networks.TESTNET)
+        return 'testnet';
+    if (networkPassphrase === Networks.PUBLIC)
+        return 'mainnet';
+    return `the network '${networkPassphrase}'`;
+}
 function describeRelayError(err) {
     return err instanceof Error ? err.message : String(err);
 }
 
+;// CONCATENATED MODULE: external "node:child_process"
+const external_node_child_process_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("node:child_process");
 ;// CONCATENATED MODULE: ./src/scanner.ts
 
 
+
+/** Registries a committed `.npmrc` may point at without a finding. */
+const DEFAULT_ALLOWED_REGISTRY_HOSTS = [
+    'registry.npmjs.org',
+    'registry.yarnpkg.com',
+    'npm.pkg.github.com',
+];
+/**
+ * Files whose contents are expected to be full of hashes (integrity
+ * checksums), so entropy detection is skipped for them.
+ */
+const ENTROPY_SKIP_FILES = new Set([
+    'package-lock.json',
+    'npm-shrinkwrap.json',
+    'yarn.lock',
+    'pnpm-lock.yaml',
+    'Cargo.lock',
+    'go.sum',
+]);
 const DEFAULT_IGNORE = [
     '.git/',
     'node_modules/',
@@ -105268,6 +105561,7 @@ const DEFAULT_IGNORE = [
     'target/',
     'src/scanner.ts',
     'test/scanner.test.ts',
+    'test/scanner-extensions.test.ts',
     'test/fixtures/',
 ];
 const SCAN_RULES = [
@@ -105344,6 +105638,18 @@ const SCAN_RULES = [
         pattern: /\b(?:require|import)\s*\(\s*['"]https?:\/\//,
     },
     {
+        // exec/execFile/spawn (and their *Sync forms) called with a command built
+        // by interpolation — a template literal containing `${...}` or a string
+        // concatenated with `+` — and `shell: true` on the same line. The shell
+        // re-parses the interpolated value, so untrusted input becomes commands.
+        // The template branch uses a lookahead plus a single `[^`]*` run so
+        // matching stays linear on long lines.
+        id: 'shell-injection',
+        severity: 'high',
+        message: 'child_process call with shell: true and an interpolated command (command injection)',
+        pattern: /\b(?:exec|execFile|spawn)(?:Sync)?\s*\(\s*(?:`(?=[^`]*\$\{)[^`]*`|['"][^'"]*['"]\s*\+)[^\n]*?\bshell\s*:\s*true\b/,
+    },
+    {
         id: 'bidi-control',
         severity: 'medium',
         message: 'Unicode bidirectional control character can hide code',
@@ -105356,9 +105662,148 @@ const SCAN_RULES = [
         pattern: /\b(?:password|passwd|api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*['"][^'"]{8,}['"]/i,
     },
 ];
+/** Shannon entropy of a string, in bits per character. */
+function shannonEntropy(value) {
+    if (value.length === 0)
+        return 0;
+    const counts = new Map();
+    for (const ch of value)
+        counts.set(ch, (counts.get(ch) ?? 0) + 1);
+    let entropy = 0;
+    for (const count of counts.values()) {
+        const p = count / value.length;
+        entropy -= p * Math.log2(p);
+    }
+    return entropy;
+}
+const HEX_TOKEN = /^[0-9a-fA-F]+$/;
+// '/' is deliberately excluded so URL paths split into short segments.
+const BASE64_TOKEN = /[A-Za-z0-9+_-]{32,}={0,2}/g;
+/** Minimum entropy (bits/char) for a base64-ish token of 32+ chars. */
+const BASE64_ENTROPY_THRESHOLD = 4.5;
+/**
+ * Hex blobs look identical to hashes (commit SHAs, WASM/Merkle digests), so
+ * they are only flagged on a line that also names a credential.
+ */
+const HEX_MIN_LENGTH = 32;
+const HEX_ENTROPY_THRESHOLD = 3.0;
+const CREDENTIAL_KEYWORD = /(?:secret|passw(?:or)?d|api[_-]?key|private[_-]?key|token|credential|auth)/i;
+/**
+ * Returns the first long, random-looking base64 or hex token on a line, or
+ * undefined. Credentials that match no fixed token pattern are still
+ * statistically random; plain identifiers, words, and paths are not.
+ */
+function findHighEntropyToken(line) {
+    BASE64_TOKEN.lastIndex = 0;
+    let match;
+    while ((match = BASE64_TOKEN.exec(line)) !== null) {
+        const token = match[0].replace(/=+$/, '');
+        if (HEX_TOKEN.test(token)) {
+            if (token.length >= HEX_MIN_LENGTH &&
+                CREDENTIAL_KEYWORD.test(line) &&
+                shannonEntropy(token) >= HEX_ENTROPY_THRESHOLD) {
+                return token;
+            }
+            continue;
+        }
+        // Require mixed character classes so long identifiers/paths do not match.
+        const classes = Number(/[a-z]/.test(token)) + Number(/[A-Z]/.test(token)) + Number(/[0-9]/.test(token));
+        if (classes < 3)
+            continue;
+        if (shannonEntropy(token) >= BASE64_ENTROPY_THRESHOLD)
+            return token;
+    }
+    return undefined;
+}
+const NPMRC_REGISTRY_LINE = /^\s*(?:@[^:\s]+:)?registry\s*=\s*(\S+)/i;
+/**
+ * Flags `.npmrc` registry overrides that point at a host outside the
+ * allowlist: a committed `.npmrc` silently redirects every `npm install`.
+ */
+function scanNpmrc(file, content, allowedHosts = DEFAULT_ALLOWED_REGISTRY_HOSTS) {
+    const allowed = new Set(allowedHosts.map((h) => h.toLowerCase()));
+    const findings = [];
+    const lines = content.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        if (/^\s*[#;]/.test(line))
+            continue;
+        const match = NPMRC_REGISTRY_LINE.exec(line);
+        if (!match)
+            continue;
+        let host;
+        try {
+            host = new URL(match[1]).hostname.toLowerCase();
+        }
+        catch {
+            host = '';
+        }
+        if (host !== '' && allowed.has(host))
+            continue;
+        findings.push({
+            file,
+            line: i + 1,
+            rule: 'npmrc-unknown-registry',
+            severity: 'high',
+            message: host
+                ? `.npmrc registry override points to unknown host "${host}"`
+                : '.npmrc registry override is not a valid URL',
+            snippet: snippetOf(line),
+        });
+    }
+    return findings;
+}
+function isNpmrc(file) {
+    return (0,external_node_path_namespaceObject.basename)(file) === '.npmrc';
+}
 function snippetOf(line) {
     const trimmed = line.trim();
     return trimmed.length > 160 ? `${trimmed.slice(0, 157)}...` : trimmed;
+}
+/** Minimum length of a suppression reason, after trimming. */
+const MIN_SUPPRESSION_REASON_LENGTH = 10;
+const SUPPRESSION_MARKER = /\bsplitstream-scan-ignore(-next-line)?(?=[ \t]|$)[ \t]*([A-Za-z0-9][A-Za-z0-9-]*)?[ \t]*([^\n]*)$/;
+/**
+ * Parses an inline suppression comment on one line, if any:
+ *
+ *   <code>  // splitstream-scan-ignore <rule-id> -- <reason>
+ *   // splitstream-scan-ignore-next-line <rule-id> -- <reason>
+ *
+ * The first form waives `<rule-id>` on its own line, the second on the line
+ * right after it. Exactly one rule is waived per comment, and the reason is
+ * mandatory (at least MIN_SUPPRESSION_REASON_LENGTH chars). Trailing block
+ * comment closers (`*\/`, `-->`) are not part of the reason. A marker with no
+ * rule id, an unknown rule id, no `--` before the reason, or a missing or
+ * too-short reason suppresses nothing and is reported as
+ * `invalid-suppression` (medium). The marker must be followed by whitespace
+ * or end the line, so prose that merely mentions it is not a marker.
+ */
+function parseSuppression(line) {
+    if (!line.includes('splitstream-scan-ignore'))
+        return undefined;
+    const match = SUPPRESSION_MARKER.exec(line);
+    if (match === null)
+        return undefined;
+    const scope = match[1] === undefined ? 'line' : 'next-line';
+    const rule = match[2] ?? '';
+    const rest = (match[3] ?? '').replace(/\s*(?:\*\/|-->)\s*$/, '');
+    if (rest !== '' && !rest.startsWith('--')) {
+        return { valid: false, problem: 'Suppression comment must separate the reason with "--"' };
+    }
+    const reason = rest.replace(/^--/, '').trim();
+    if (rule === '') {
+        return { valid: false, problem: 'Suppression comment must name the rule id it waives' };
+    }
+    if (!SCAN_RULES.some((entry) => entry.id === rule) && !EXTRA_SUPPRESSIBLE_RULES.includes(rule)) {
+        return { valid: false, problem: `Suppression comment names unknown rule "${rule}"` };
+    }
+    if (reason.length < MIN_SUPPRESSION_REASON_LENGTH) {
+        return {
+            valid: false,
+            problem: `Suppression of ${rule} needs a reason ("-- <why this is safe>", at least ${MIN_SUPPRESSION_REASON_LENGTH} chars)`,
+        };
+    }
+    return { valid: true, scope, rule, reason };
 }
 /**
  * Scans one text payload and returns every rule match.
@@ -105369,11 +105814,14 @@ function snippetOf(line) {
  * (`scan-limit` / `scan-timeout`) so unscanned content is reported, never
  * silently treated as clean.
  */
+/** Line-level rules outside SCAN_RULES that a suppression comment may name. */
+const EXTRA_SUPPRESSIBLE_RULES = ['high-entropy-string'];
 function scanText(file, content, options = {}) {
     const maxLineLength = options.maxLineLength ?? 10_000;
     const maxScanMs = options.maxScanMsPerFile ?? 1_000;
     const now = options.now ?? Date.now;
     const deadline = now() + maxScanMs;
+    const checkEntropy = (options.entropy ?? true) && !ENTROPY_SKIP_FILES.has((0,external_node_path_namespaceObject.basename)(file));
     const findings = [];
     const lines = content.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {
@@ -105403,10 +105851,40 @@ function scanText(file, content, options = {}) {
                 snippet: snippetOf(rawLine),
             });
         }
+        const marker = parseSuppression(rawLine);
+        if (marker !== undefined && !marker.valid) {
+            findings.push({
+                file,
+                line: i + 1,
+                rule: 'invalid-suppression',
+                severity: 'medium',
+                message: marker.problem,
+                snippet: snippetOf(rawLine),
+            });
+        }
+        const previous = i > 0 ? parseSuppression(lines[i - 1]) : undefined;
+        const active = [
+            marker?.valid && marker.scope === 'line' ? marker : undefined,
+            previous?.valid && previous.scope === 'next-line' ? previous : undefined,
+        ].filter((entry) => entry !== undefined);
         for (const rule of SCAN_RULES) {
             rule.pattern.lastIndex = 0;
             if (!rule.pattern.test(line))
                 continue;
+            const suppression = active.find((entry) => entry.rule === rule.id);
+            if (suppression !== undefined) {
+                // Kept as a low (non-blocking) finding so reviewers still see what
+                // was waived and why in annotations and the job summary.
+                findings.push({
+                    file,
+                    line: i + 1,
+                    rule: 'suppressed',
+                    severity: 'low',
+                    message: `${rule.id} (${rule.severity}) suppressed: ${suppression.reason}`,
+                    snippet: snippetOf(line),
+                });
+                continue;
+            }
             findings.push({
                 file,
                 line: i + 1,
@@ -105416,7 +105894,33 @@ function scanText(file, content, options = {}) {
                 snippet: snippetOf(line),
             });
         }
+        if (checkEntropy) {
+            const token = findHighEntropyToken(line);
+            const suppression = active.find((entry) => entry.rule === 'high-entropy-string');
+            if (token !== undefined && suppression !== undefined) {
+                findings.push({
+                    file,
+                    line: i + 1,
+                    rule: 'suppressed',
+                    severity: 'low',
+                    message: `high-entropy-string (medium) suppressed: ${suppression.reason}`,
+                    snippet: snippetOf(line),
+                });
+            }
+            else if (token !== undefined) {
+                findings.push({
+                    file,
+                    line: i + 1,
+                    rule: 'high-entropy-string',
+                    severity: 'medium',
+                    message: `High-entropy string (${token.length} chars) may be a hardcoded credential`,
+                    snippet: snippetOf(line),
+                });
+            }
+        }
     }
+    if (isNpmrc(file))
+        findings.push(...scanNpmrc(file, content, options.allowedRegistryHosts));
     return findings;
 }
 function isIgnored(relPath, ignores) {
@@ -105457,11 +105961,123 @@ function scanDirectory(rootDir, options = {}) {
     walk(rootDir);
     return findings;
 }
-function isBlocking(finding) {
-    return finding.severity === 'high' || finding.severity === 'critical';
+/**
+ * Parses `git log -p --unified=0` output into the lines each commit added,
+ * keyed by commit and file with their new-file line numbers.
+ */
+function parseGitLogPatch(output) {
+    const chunks = [];
+    let commit = '';
+    let current;
+    let nextLine = 0;
+    for (const raw of output.split('\n')) {
+        const commitMatch = /^commit ([0-9a-f]{7,64})\b/.exec(raw);
+        if (commitMatch) {
+            commit = commitMatch[1];
+            current = undefined;
+            continue;
+        }
+        if (raw.startsWith('diff --git ')) {
+            current = undefined;
+            continue;
+        }
+        if (raw.startsWith('+++ ')) {
+            const path = raw.slice(4);
+            if (path === '/dev/null') {
+                current = undefined;
+                continue;
+            }
+            current = { commit, file: path.replace(/^b\//, ''), lines: [] };
+            chunks.push(current);
+            continue;
+        }
+        const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(raw);
+        if (hunk) {
+            nextLine = Number(hunk[1]);
+            continue;
+        }
+        if (current && raw.startsWith('+')) {
+            current.lines.push({ line: nextLine, text: raw.slice(1) });
+            nextLine++;
+        }
+    }
+    return chunks;
+}
+/**
+ * Scans every line ever added in git history, so a secret that was committed
+ * and later deleted is still reported. Each finding carries the commit that
+ * introduced it. Ignored paths and the usual bounds apply.
+ */
+function scanGitHistory(repoDir, options = {}) {
+    const ignores = [...DEFAULT_IGNORE, ...(options.ignore ?? [])];
+    const output = execFileSync('git', [
+        '-C',
+        repoDir,
+        'log',
+        '-p',
+        '--no-color',
+        '--no-ext-diff',
+        '--no-renames',
+        '--unified=0',
+        '--format=commit %H',
+        options.range ?? '--all',
+    ], { encoding: 'utf8', maxBuffer: options.maxBuffer ?? 256 * 1024 * 1024 });
+    const findings = [];
+    const seen = new Set();
+    // git log is newest-first; walk oldest-first so each leak is reported once,
+    // at the commit that introduced it.
+    for (const chunk of parseGitLogPatch(output).reverse()) {
+        if (isIgnored(chunk.file, ignores))
+            continue;
+        for (const { line, text } of chunk.lines) {
+            if (text.includes('\u0000'))
+                continue;
+            for (const finding of scanText(chunk.file, text, options)) {
+                const key = `${finding.file}\u0000${finding.rule}\u0000${text.trim()}`;
+                if (seen.has(key))
+                    continue;
+                seen.add(key);
+                findings.push({ ...finding, line, commit: chunk.commit });
+            }
+        }
+    }
+    return findings;
+}
+/** Severities from least to most severe. */
+const SEVERITIES = ['low', 'medium', 'high', 'critical'];
+/** Findings at or above this severity block a run unless configured otherwise. */
+const DEFAULT_SEVERITY_THRESHOLD = 'high';
+/**
+ * Parses the severity threshold input (case-insensitive, surrounding
+ * whitespace ignored). Empty means the default (`high`). Anything other than
+ * low, medium, high, or critical throws, so a typo never silently loosens the
+ * scan.
+ */
+function parseSeverityThreshold(value) {
+    const normalized = (value ?? '').trim().toLowerCase();
+    if (normalized === '')
+        return DEFAULT_SEVERITY_THRESHOLD;
+    if (!SEVERITIES.includes(normalized)) {
+        throw new Error(`invalid malware scan severity threshold "${value}" (expected one of ${SEVERITIES.join(', ')})`);
+    }
+    return normalized;
+}
+/** The severities that block at `threshold`, joined for messages: "high/critical". */
+function blockingSeveritiesLabel(threshold = DEFAULT_SEVERITY_THRESHOLD) {
+    return SEVERITIES.slice(SEVERITIES.indexOf(threshold)).join('/');
+}
+/**
+ * True when the finding's severity is at or above `threshold` (default
+ * `high`, i.e. high and critical block; `medium` also blocks medium findings;
+ * `critical` blocks only critical ones). Findings below the threshold are
+ * warnings only.
+ */
+function isBlocking(finding, threshold = DEFAULT_SEVERITY_THRESHOLD) {
+    return SEVERITIES.indexOf(finding.severity) >= SEVERITIES.indexOf(threshold);
 }
 function formatFinding(finding) {
-    return `${finding.file}:${finding.line} [${finding.severity}] ${finding.rule}: ${finding.message}`;
+    const at = finding.commit ? ` (commit ${finding.commit.slice(0, 12)})` : '';
+    return `${finding.file}:${finding.line}${at} [${finding.severity}] ${finding.rule}: ${finding.message}`;
 }
 /** Escapes a value for safe inclusion in a markdown table cell. */
 function escapeTableCell(value) {
@@ -105472,14 +106088,14 @@ function escapeTableCell(value) {
  * (`core.summary`), so reviewers see them on the run page. Rows are capped;
  * any overflow is reported as a count, never silently dropped.
  */
-function renderFindingsSummaryMarkdown(findings, maxRows = 50) {
+function renderFindingsSummaryMarkdown(findings, maxRows = 50, threshold = DEFAULT_SEVERITY_THRESHOLD) {
     const lines = ['## Malware scan findings', ''];
     if (findings.length === 0) {
         lines.push('No findings.');
         return lines.join('\n');
     }
-    const blocking = findings.filter(isBlocking).length;
-    lines.push(`${findings.length} finding(s), ${blocking} blocking (high/critical).`, '', '| File | Line | Severity | Rule | Message |', '| --- | ---: | --- | --- | --- |');
+    const blocking = findings.filter((finding) => isBlocking(finding, threshold)).length;
+    lines.push(`${findings.length} finding(s), ${blocking} blocking (${blockingSeveritiesLabel(threshold)}).`, '', '| File | Line | Severity | Rule | Message |', '| --- | ---: | --- | --- | --- |');
     for (const finding of findings.slice(0, maxRows)) {
         lines.push(`| ${escapeTableCell(finding.file)} | ${finding.line} | ${finding.severity} | ` +
             `${escapeTableCell(finding.rule)} | ${escapeTableCell(finding.message)} |`);
@@ -105488,6 +106104,23 @@ function renderFindingsSummaryMarkdown(findings, maxRows = 50) {
         lines.push('', `…and ${findings.length - maxRows} more finding(s) not shown.`);
     }
     return lines.join('\n');
+}
+/**
+ * Builds the JSON report for tooling. Each finding carries exactly file, line,
+ * rule, severity, and message; snippets are left out so leaked secrets are
+ * never copied into a report artifact. Findings keep scan order.
+ */
+function buildJsonReport(findings) {
+    return {
+        version: 1,
+        total: findings.length,
+        blocking: findings.filter((finding) => isBlocking(finding)).length,
+        findings: findings.map(({ file, line, rule, severity, message }) => ({ file, line, rule, severity, message })),
+    };
+}
+/** Serializes the JSON report (pretty-printed, trailing newline). */
+function renderFindingsJson(findings) {
+    return `${JSON.stringify(buildJsonReport(findings), null, 2)}\n`;
 }
 
 ;// CONCATENATED MODULE: ./src/index.ts
@@ -105517,7 +106150,9 @@ function renderFindingsSummaryMarkdown(findings, maxRows = 50) {
  *   5. Write the manifest to manifests/cycle-<id>.json as the audit trail —
  *      refusing to rewrite an existing manifest with different content.
  *   6. Unless dry-run: relay post_cycle_root via Soroban RPC and confirm it
- *      landed; print the tx to the job summary.
+ *      landed; print the tx to the job summary. With simulate_relay, steps 2-5
+ *      run against the chain exactly as in a real run, but post_cycle_root is
+ *      only simulated (success + resource fee reported) and never submitted.
  */
 class ActionError extends Error {
     constructor(message, options) {
@@ -105554,12 +106189,21 @@ function parseSince(input) {
 async function main() {
     const poolAmount = parseStroops(getInput('cycle_pool_amount', { required: true }).trim(), 'cycle_pool_amount');
     const dryRun = getBooleanInput('dry_run');
+    const simulateRelay = getBooleanInput('simulate_relay');
     const configPath = getInput('config_path') || '.github/splitstream.yml';
     const manifestDir = getInput('manifest_dir') || 'manifests';
     const rpcUrlInput = getInput('rpc_url');
     const cycleIdInput = getInput('cycle_id');
     const sinceInput = getInput('since');
     const malwareScan = getInput('malware_scan').trim() !== 'false';
+    let scanThreshold;
+    try {
+        scanThreshold = parseSeverityThreshold(getInput('malware_scan_severity_threshold'));
+    }
+    catch (error) {
+        throw new ActionError(error.message);
+    }
+    const maxFee = parseStroops(getInput('max_fee').trim() || DEFAULT_MAX_FEE.toString(), 'max_fee');
     const excludeAuthorsInput = getInput('exclude_authors');
     const excludedAuthors = excludeAuthorsInput
         .split(',')
@@ -105568,6 +106212,10 @@ async function main() {
     const githubToken = (external_node_process_default()).env.GITHUB_TOKEN;
     if (githubToken === undefined || githubToken === '') {
         throw new ActionError('GITHUB_TOKEN environment variable is required');
+    }
+    if (dryRun && simulateRelay) {
+        throw new ActionError('dry_run and simulate_relay cannot both be true: dry_run skips every RPC call, ' +
+            'simulate_relay needs them to simulate post_cycle_root; pick one');
     }
     const oracleSecret = (external_node_process_default()).env.ORACLE_SECRET_KEY;
     if (!dryRun && (oracleSecret === undefined || oracleSecret === '')) {
@@ -105578,20 +106226,21 @@ async function main() {
         const findings = scanDirectory(external_node_process_default().cwd());
         for (const finding of findings) {
             const line = formatFinding(finding);
-            if (isBlocking(finding))
+            if (isBlocking(finding, scanThreshold))
                 error(line);
             else
                 core_warning(line);
         }
-        const blocking = findings.filter(isBlocking);
+        const blocking = findings.filter((finding) => isBlocking(finding, scanThreshold));
+        const blockingLabel = blockingSeveritiesLabel(scanThreshold);
         if ((external_node_process_default()).env.GITHUB_STEP_SUMMARY) {
-            await summary_summary.addRaw(renderFindingsSummaryMarkdown(findings), true).write();
+            await summary_summary.addRaw(renderFindingsSummaryMarkdown(findings, 50, scanThreshold), true).write();
         }
         if (blocking.length > 0) {
-            throw new ActionError(`malware scan failed with ${blocking.length} high/critical finding(s); ` +
-                `fix them or set malware_scan=false to bypass`);
+            throw new ActionError(`malware scan failed with ${blocking.length} ${blockingLabel} finding(s) ` +
+                `(malware_scan_severity_threshold=${scanThreshold}); fix them or set malware_scan=false to bypass`);
         }
-        info(`malware scan OK: ${findings.length} low/medium finding(s)`);
+        info(`malware scan OK: ${findings.length} non-blocking finding(s) below ${scanThreshold} severity`);
     }
     else {
         core_warning('malware_scan=false: skipping malware protection scan');
@@ -105676,10 +106325,20 @@ async function main() {
     }
     // --- ingestion + issue counts ---
     const octokit = getOctokit(githubToken);
-    const { contributions, mergedPrCount, warnings } = await ingestCycle(octokit, registry.repos, sinceIso);
+    const { contributions, mergedPrCount, revertedPrs, warnings } = await ingestCycle(octokit, registry.repos, sinceIso);
     for (const warning of warnings)
         core_warning(warning);
     info(`ingested ${mergedPrCount} merged PR(s) in window; ${contributions.length} (PR, issue) contribution(s) with closing references`);
+    if (revertedPrs.length > 0) {
+        // Counts are never reduced by a revert — the policy is documented in
+        // docs/how-it-works.md and src/counts.ts. Surface every revert loudly so
+        // the decision to leave the count in place is visible in the run log.
+        core_warning(`revert PR(s) merged in this window — per policy a revert never un-counts the issues it undoes; ` +
+            `counts below are unchanged (see docs/how-it-works.md):`);
+        for (const pr of revertedPrs) {
+            core_warning(`  - ${pr.owner}/${pr.repo}#${pr.number} by ${pr.author} ("${pr.title}")`);
+        }
+    }
     const { countsByGithub, unregistered, excluded } = countIssuesByContributor(contributions, registry, { excludedAuthors });
     if (excluded.length > 0) {
         info(`excluded PR authors (via exclude_authors): ${excluded
@@ -105711,18 +106370,22 @@ async function main() {
         merkleRoot: merkleRootHex,
         merkle,
     });
-    const { path: manifestPath, wrote } = writeManifestFile({ manifestDir, manifest, dryRun });
+    // A simulated relay posts nothing on-chain, so its manifest must never be
+    // mistaken for the audit trail: it gets the same never-counted .dry-run name.
+    const postsRoot = !dryRun && !simulateRelay;
+    const { path: manifestPath, wrote } = writeManifestFile({ manifestDir, manifest, dryRun: !postsRoot });
     info(wrote
         ? `wrote distribution manifest to ${manifestPath}`
         : `manifest ${manifestPath} already matches the computed distribution; audit trail left untouched`);
     info(`pool=${manifest.poolAmount} stroops, totalIssuesClosed=${manifest.totalIssuesClosed}, ` +
         `dustRemainder=${manifest.dustRemainder} stroops (left in vault), merkleRoot=${merkleRootHex}`);
-    info(buildManifestSummaryMarkdown(manifest, { manifestPath, dryRun }));
+    info(buildManifestSummaryMarkdown(manifest, { manifestPath, dryRun: !postsRoot }));
     setOutput('cycle_id', String(cycleId));
     setOutput('manifest_path', manifestPath);
     setOutput('merkle_root', merkleRootHex);
     setOutput('dust_remainder', manifest.dustRemainder);
-    setOutput('dry_run', String(dryRun));
+    setOutput('dry_run', String(!postsRoot));
+    setOutput('relay_simulated', String(simulateRelay));
     // --- relay (skip in dry-run) ---
     if (dryRun) {
         info('dry_run=true: skipping on-chain relay — manifest and Merkle root computed only');
@@ -105730,6 +106393,37 @@ async function main() {
     }
     const { server, vault, keypair } = relayContext;
     const totalAmount = payouts.entries.reduce((sum, entry) => sum + BigInt(entry.amount), 0n);
+    if (simulateRelay) {
+        const simulation = await simulateCycleRoot({
+            server,
+            vault,
+            keypair,
+            expectedOracleAccount: registry.oracleAccount,
+            networkPassphrase: networkPassphrase(registry.network),
+            cycleId,
+            root: merkle.root,
+            totalAmount,
+        });
+        info(`simulate_relay=true: post_cycle_root(${cycleId}) simulation succeeded — NOT submitted, nothing posted on-chain ` +
+            `(minResourceFee=${simulation.minResourceFee} stroops, estimatedFee=${simulation.estimatedFee} stroops, ` +
+            `latestLedger=${simulation.latestLedger})`);
+        setOutput('simulated_resource_fee', simulation.minResourceFee);
+        await summary_summary
+            .addHeading('Relay simulated (not submitted)')
+            .addTable([
+            ['cycle', 'total_amount', 'min resource fee', 'estimated fee', 'latest ledger'],
+            [
+                String(cycleId),
+                totalAmount.toString(),
+                simulation.minResourceFee,
+                simulation.estimatedFee,
+                String(simulation.latestLedger),
+            ],
+        ])
+            .addRaw(`Merkle root: \`${merkleRootHex}\` — manifest: \`${manifestPath}\` (not committed)`)
+            .write();
+        return;
+    }
     const feeBumpSecret = (external_node_process_default()).env.FEE_BUMP_SECRET_KEY;
     const feeBumpKeypair = feeBumpSecret !== undefined && feeBumpSecret !== '' ? base_keypair/* Keypair */.A.fromSecret(feeBumpSecret) : undefined;
     const relayResult = await relayCycleRoot({
@@ -105742,6 +106436,7 @@ async function main() {
         root: merkle.root,
         totalAmount,
         feeBumpKeypair,
+        maxFee,
     });
     info(`relayed merkle root on-chain: tx=${relayResult.hash} status=${relayResult.status} ledger=${relayResult.ledger}`);
     const summary = summary_summary
@@ -105764,7 +106459,23 @@ async function main() {
         ])
             .addRaw('Add them to the registry before the next cycle to be paid.');
     }
+    const uniqueWarnings = deduplicateWarnings(warnings);
+    if (uniqueWarnings.length > 0) {
+        summary.addHeading('Ingestion warnings').addList(uniqueWarnings);
+    }
     await summary.write();
+}
+/** Deduplicates ingestion warning strings while preserving first-seen order. */
+function deduplicateWarnings(warnings) {
+    const seen = new Set();
+    const unique = [];
+    for (const warning of warnings) {
+        if (!seen.has(warning)) {
+            seen.add(warning);
+            unique.push(warning);
+        }
+    }
+    return unique;
 }
 async function run() {
     try {
@@ -105778,3 +106489,5 @@ async function run() {
 }
 void run();
 
+var __webpack_exports__deduplicateWarnings = __webpack_exports__.G;
+export { __webpack_exports__deduplicateWarnings as deduplicateWarnings };

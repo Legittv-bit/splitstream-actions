@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { Keypair } from '@stellar/stellar-sdk';
+import { z } from 'zod';
 import {
   assertNonOverlappingCycleWindow,
   buildManifest,
@@ -287,6 +288,78 @@ describe('readLastManifestWindow (cycle-window detection)', () => {
     });
     expect(() => readLastManifestWindow(dir)).toThrow(ManifestError);
     rmSync(dir, { recursive: true, force: true });
+  });
+});
+
+describe('distribution manifest JSON schema (#93)', () => {
+  const manifestJsonSchema = JSON.parse(
+    readFileSync(join(import.meta.dirname, '..', 'schemas', 'distribution-manifest.schema.json'), 'utf8'),
+  );
+  const manifestSchema = z.fromJSONSchema(manifestJsonSchema);
+
+  function manifestWithProofs() {
+    const payouts = computePayouts(
+      countsMap([
+        ['octocat', 3],
+        ['some-dev', 1],
+      ]),
+      REGISTRY,
+      5_000_000_000n,
+    );
+    const merkle = buildMerkleRoot(
+      payouts.entries.map((e) => ({ stellar: e.stellar, amount: BigInt(e.amount) })),
+    );
+    return buildManifest({
+      cycleId: 4,
+      poolAmount: '5000000000',
+      totalIssuesClosed: payouts.totalIssuesClosed,
+      entries: payouts.entries,
+      dustRemainder: payouts.dustRemainder,
+      merkleRoot: merkle.root.toString('hex'),
+      merkle,
+      generatedAt: '2026-09-08T00:00:00.000Z',
+    });
+  }
+
+  it('validates buildManifest output with and without Merkle proofs', () => {
+    const withProofs = manifestWithProofs();
+    const withoutProofs = buildManifest({
+      cycleId: withProofs.cycleId,
+      poolAmount: withProofs.poolAmount,
+      totalIssuesClosed: withProofs.totalIssuesClosed,
+      entries: withProofs.entries.map(({ proof: _proof, ...entry }) => entry),
+      dustRemainder: withProofs.dustRemainder,
+      merkleRoot: withProofs.merkleRoot,
+      generatedAt: withProofs.generatedAt,
+    });
+
+    expect(manifestSchema.safeParse(withProofs).success).toBe(true);
+    expect(manifestSchema.safeParse(withoutProofs).success).toBe(true);
+    expect(manifestSchema.parse(withProofs)).toEqual(withProofs);
+  });
+
+  it('rejects manifests that violate the published JSON schema', () => {
+    const manifest = manifestWithProofs();
+    const entry = manifest.entries[0]!;
+    const { merkleRoot: _merkleRoot, ...missingRoot } = manifest;
+    const invalid: Array<[string, unknown]> = [
+      ['unsupported version', { ...manifest, version: 2 }],
+      ['missing merkleRoot', missingRoot],
+      ['numeric amount', { ...manifest, entries: [{ ...entry, amount: 1 }] }],
+      ['numeric pool', { ...manifest, poolAmount: 5000000000 }],
+      ['zero pool', { ...manifest, poolAmount: '0' }],
+      ['malformed root', { ...manifest, merkleRoot: 'abc' }],
+      ['malformed proof sibling', { ...manifest, entries: [{ ...entry, proof: ['not-a-hash'] }] }],
+      ['unknown top-level field', { ...manifest, extra: true }],
+      ['unknown entry field', { ...manifest, entries: [{ ...entry, extra: true }] }],
+      ['empty entries', { ...manifest, entries: [] }],
+      ['zero issues closed', { ...manifest, entries: [{ ...entry, issuesClosed: 0 }] }],
+      ['negative cycle id', { ...manifest, cycleId: -1 }],
+    ];
+
+    for (const [label, value] of invalid) {
+      expect(manifestSchema.safeParse(value).success, label).toBe(false);
+    }
   });
 });
 

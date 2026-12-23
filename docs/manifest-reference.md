@@ -9,6 +9,11 @@ The manifest is written to `manifests/cycle-<id>.json` and committed to git
 before the relay runs. Treat the committed file, not the chain, as the record of
 what was distributed.
 
+The machine-readable JSON Schema for this format is
+[`schemas/distribution-manifest.schema.json`](../schemas/distribution-manifest.schema.json)
+(JSON Schema draft 2020-12). `buildManifest()` output is validated against it in
+`test/manifest.test.ts`, so the schema and the producer cannot drift silently.
+
 ## Fields
 
 | Field | Type | Meaning |
@@ -23,6 +28,7 @@ what was distributed.
 | `entries[].stellar` | string | The contributor's `G...` public key. |
 | `entries[].issuesClosed` | integer (JSON number) | Distinct issues this contributor closed this cycle. |
 | `entries[].amount` | **decimal string** | Payout in stroops, from the floor formula. |
+| `entries[].proof` | array of strings, optional | Bottom-up hex-encoded 32-byte Merkle proof siblings for direct claims. Present when the manifest is built with a Merkle tree. |
 | `dustRemainder` | **decimal string** | `poolAmount - sum(entries[].amount)`. Always present, including `"0"`. |
 | `merkleRoot` | string | 64 hex characters — the 32-byte root over the payout leaves. |
 

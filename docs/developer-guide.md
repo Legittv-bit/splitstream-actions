@@ -21,6 +21,7 @@ rustup target add wasm32v1-none   # already declared in rust-toolchain.toml
 | `npm run test:watch` | vitest in watch mode. |
 | `npm run test:integration` | `vitest run test/relay.integration.test.ts` — gated, see below. |
 | `npm run verify:manifest` | Validate `manifests/cycle-<id>.json` (version, shape) and re-derive each Merkle root; exits non-zero on missing, malformed, unsupported, or mismatched manifests. Pass a cycle id or path to check one file. |
+| `npm run scan` | Malware scan of the checkout (CI runs it on every PR); exits 1 on high/critical findings. Pass `-- --format json` to print a JSON report (`{ version, total, blocking, findings }`, each finding with `file`, `line`, `rule`, `severity`, `message`) to stdout, and/or `-- --output <path>` to write that report to a file. |
 | `npm run build` | `ncc build src/index.ts -o dist` plus the `dist/scan` and `dist/verify-manifest` CLI bundles. |
 | `npm run check` | `typecheck` + `test` + `build`. This is exactly what the Node CI job runs on every push and PR to `main`. |
 | `cargo test --workspace` | Contract unit tests, including the cross-language Merkle golden fixture. |
@@ -47,16 +48,39 @@ src/verify-manifest.ts         manifest verification logic + CLI runner
 src/verify-manifest-cli.ts     standalone verify:manifest entrypoint
 src/relay.ts                   Soroban RPC: cycle query, build/sign/submit/confirm
 schemas/splitstream.schema.ts  the zod registry schema
+schemas/distribution-manifest.schema.json  JSON Schema for distribution manifests
 Cargo.toml                     Rust workspace root
 contracts/vault/src/           the Soroban vault (lib, storage, merkle, claims)
 contracts/vault/src/test.rs    Rust tests incl. the shared golden Merkle fixture
 ```
 
-Unit suites cover `registry`, `counts`, `manifest`, `merkle` (golden), and
-`ingest`. `test/relay.integration.test.ts` also holds two always-on unit blocks —
-the oracle self-verification check and `parseCycleInfo` — which run under plain
-`npm test` against stubbed RPC servers; only the testnet blocks in that file are
-gated.
+Unit suites cover `registry`, `counts`, `manifest`, `merkle` (golden + a
+measured 10k-leaf scale guard), and `ingest`. `test/relay.test.ts` and
+`test/relay-simulate.test.ts` cover the relay's failure paths and dry-run
+against stubbed RPC servers: a `FAILED` transaction names its ledger, a missing
+relay account says to fund it, any `get_cycle_info` reply that is not a valid
+`CycleInfo` map throws, and `simulateCycleRoot` simulates `post_cycle_root`
+without ever submitting. `test/relay.integration.test.ts` also holds always-on
+unit blocks — the oracle self-verification check, the root ScVal pin, the relay
+fee cap, and `parseCycleInfo` — which run under plain `npm test`; only the
+testnet blocks in that file are gated.
+
+## Running the malware scanner locally
+
+`npm run scan` (after `npm run scan:build`) scans the working tree. Extra flags:
+
+| Flag | Effect |
+| --- | --- |
+| `--history` | Also scans every line ever added in git history (all refs), so a secret committed and later deleted is still reported, tagged with the commit that introduced it. |
+| `--history=<range>` | Limits the history scan to a `git log` revision range, e.g. `main..HEAD`. |
+| `--sarif <file>` | Writes findings as SARIF 2.1.0. Upload it with `github/codeql-action/upload-sarif` to show findings as code-scanning alerts on pull requests. |
+
+Example: `npm run scan -- --history --sarif scan.sarif`.
+
+A committed `.npmrc` whose registry points at a host outside
+`registry.npmjs.org`, `registry.yarnpkg.com`, and `npm.pkg.github.com` is a
+high-severity finding. Long high-entropy strings are medium-severity
+warnings.
 
 ## Verifying the Merkle implementation
 
@@ -103,6 +127,17 @@ Procedure after any change to `src/merkle.ts`, to
 
 `splitstream-core`'s `merkle.rs` is frozen; treat any change to it as a breaking
 protocol change and re-run this cross-check before trusting a relayed root.
+
+### Scale guard (10k leaves)
+
+`test/merkle.test.ts` builds a 10,000-leaf tree and pins three things: the
+wall-clock build time (measured, generous 3s budget so CI noise cannot flake),
+the level shape (each level must be exactly `ceil(prev / 2)`), and the hash
+work (`hashCount` on the returned tree must be exactly `2n - 1`). Together they
+catch accidental quadratic behavior — a pairing loop that re-processes a level
+breaks the level shape and inflates `hashCount`; a pathological comparator
+blows the time budget. `buildMerkleRoot()` decodes each public key exactly once
+before sorting, never inside the comparator.
 
 ## Gated integration tests (testnet)
 

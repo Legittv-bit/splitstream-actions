@@ -60,6 +60,13 @@ export interface Contribution {
 export interface IngestedCycle {
   contributions: Contribution[];
   mergedPrCount: number;
+  /**
+   * Merged PRs in the window that look like reverts (GitHub's Revert button or
+   * `git revert` output). Detection is best-effort and changes no counts — see
+   * the revert policy in `src/counts.ts`: a revert never un-counts. These are
+   * surfaced so the run log shows which paid work was undone.
+   */
+  revertedPrs: Array<{ owner: string; repo: string; number: number; author: string; title: string }>;
   warnings: string[];
 }
 
@@ -267,6 +274,20 @@ export function extractClosingIssueRefs(body: string | null): number[] {
   return [...refs];
 }
 
+/**
+ * Best-effort detection of a revert PR: GitHub's Revert button produces the
+ * title `Revert "<original title>"` with the body `This reverts commit <sha>`,
+ * and `git revert` produces the same body line. A PR that matches is reported
+ * (never netted — see the revert policy in `src/counts.ts`).
+ */
+const REVERT_TITLE_RE = /^revert\s+"/i;
+const REVERT_BODY_RE = /\bthis reverts commit\b/i;
+
+export function isRevertPullRequest(pr: { title: string; body: string | null }): boolean {
+  if (REVERT_TITLE_RE.test(pr.title.trim())) return true;
+  return pr.body !== null && REVERT_BODY_RE.test(pr.body);
+}
+
 export async function findMergedPullRequests(
   octokit: Octokit,
   repos: RepoRef[],
@@ -289,7 +310,36 @@ export async function findMergedPullRequests(
     );
   }
 
-  for (const { owner, name: repo } of repos) {
+  for (const { owner: rawOwner, name: rawRepo } of repos) {
+    let owner = rawOwner;
+    let repo = rawRepo;
+
+    if (typeof octokit.rest.repos?.get === 'function') {
+      try {
+        const { data: repoData } = await octokit.rest.repos.get({ owner: rawOwner, repo: rawRepo });
+        if (repoData?.owner?.login && repoData?.name) {
+          if (repoData.owner.login !== rawOwner || repoData.name !== rawRepo) {
+            warnings.push(
+              `repository ${rawOwner}/${rawRepo} moved to ${repoData.owner.login}/${repoData.name}; using canonical location`,
+            );
+            owner = repoData.owner.login;
+            repo = repoData.name;
+          }
+        }
+      } catch (err) {
+        const status = (err as { status?: number })?.status;
+        if (status === 404) {
+          throw new IngestError(
+            `repository ${rawOwner}/${rawRepo} was not found (deleted or transferred without redirect)`,
+            { cause: err },
+          );
+        }
+        throw new IngestError(
+          `failed to resolve repository ${rawOwner}/${rawRepo}: ${describeError(err)}`,
+          { cause: err },
+        );
+      }
+    }
     // GitHub's list endpoint cannot filter by merged_at, so narrow the crawl
     // by ordering: sort by updated_at descending and stop paging once a whole
     // page was last updated before the window. That is safe because merging
@@ -304,30 +354,93 @@ export async function findMergedPullRequests(
       updated_at: string;
       user: { login: string } | null;
     }> = [];
-    try {
-      for (let page = 1; ; page++) {
-        const { data } = await octokit.rest.pulls.list({
-          owner,
-          repo,
-          state: 'closed',
-          sort: 'updated',
-          direction: 'desc',
-          per_page: 100,
-          page,
-        });
-        results.push(...data);
-        if (data.length < 100) break;
-        const pagePredatesWindow = data.every((pr) => {
-          const updatedMs = Date.parse(pr.updated_at);
-          return !Number.isNaN(updatedMs) && updatedMs < sinceMs;
-        });
-        if (pagePredatesWindow) break;
+
+    if (typeof octokit.graphql === 'function') {
+      interface GraphQLSearchResponse {
+        search: {
+          pageInfo: { hasNextPage: boolean; endCursor: string | null };
+          nodes: Array<{
+            number: number;
+            title: string;
+            body: string | null;
+            mergedAt: string | null;
+            updatedAt: string;
+            author: { login: string } | null;
+          } | null>;
+        };
       }
-    } catch (err) {
-      throw new IngestError(
-        `failed to list closed PRs for ${owner}/${repo}: ${describeError(err)}`,
-        { cause: err },
-      );
+
+      const query = `
+        query($q: String!, $cursor: String) {
+          search(query: $q, type: ISSUE, first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on PullRequest {
+                number
+                title
+                body
+                mergedAt
+                updatedAt
+                author { login }
+              }
+            }
+          }
+        }
+      `;
+
+      try {
+        let cursor: string | null = null;
+        for (;;) {
+          const res: GraphQLSearchResponse = await octokit.graphql(query, {
+            q: `repo:${owner}/${repo} is:pr is:merged merged:>=${sinceIso}`,
+            cursor,
+          });
+          for (const node of res.search.nodes) {
+            if (!node || typeof node.number !== 'number') continue;
+            results.push({
+              number: node.number,
+              title: node.title,
+              body: node.body ?? null,
+              merged_at: node.mergedAt,
+              updated_at: node.updatedAt,
+              user: node.author ? { login: node.author.login } : null,
+            });
+          }
+          if (!res.search.pageInfo.hasNextPage || !res.search.pageInfo.endCursor) break;
+          cursor = res.search.pageInfo.endCursor;
+        }
+      } catch (err) {
+        throw new IngestError(
+          `failed to search merged PRs via GraphQL for ${owner}/${repo}: ${describeError(err)}`,
+          { cause: err },
+        );
+      }
+    } else {
+      try {
+        for (let page = 1; ; page++) {
+          const { data } = await octokit.rest.pulls.list({
+            owner,
+            repo,
+            state: 'closed',
+            sort: 'updated',
+            direction: 'desc',
+            per_page: 100,
+            page,
+          });
+          results.push(...data);
+          if (data.length < 100) break;
+          const pagePredatesWindow = data.every((pr) => {
+            const updatedMs = Date.parse(pr.updated_at);
+            return !Number.isNaN(updatedMs) && updatedMs < sinceMs;
+          });
+          if (pagePredatesWindow) break;
+        }
+      } catch (err) {
+        throw new IngestError(
+          `failed to list closed PRs for ${owner}/${repo}: ${describeError(err)}`,
+          { cause: err },
+        );
+      }
     }
 
     for (const pr of results) {
@@ -400,7 +513,17 @@ export async function ingestCycle(
   const { prs, warnings } = await findMergedPullRequests(octokit, repos, sinceIso);
 
   const contributions: Contribution[] = [];
+  const revertedPrs: IngestedCycle['revertedPrs'] = [];
   for (const pr of prs) {
+    if (isRevertPullRequest(pr)) {
+      revertedPrs.push({
+        owner: pr.owner,
+        repo: pr.repo,
+        number: pr.number,
+        author: pr.author,
+        title: pr.title,
+      });
+    }
     const refs = extractClosingIssueRefs(pr.body);
     for (const issueNumber of refs) {
       contributions.push({
@@ -414,5 +537,5 @@ export async function ingestCycle(
     }
   }
 
-  return { contributions, mergedPrCount: prs.length, warnings };
+  return { contributions, mergedPrCount: prs.length, revertedPrs, warnings };
 }

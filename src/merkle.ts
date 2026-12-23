@@ -85,6 +85,13 @@ export interface MerkleTree {
   root: Buffer;
   leaves: Buffer[];
   levels: Buffer[][];
+  /**
+   * Total sha256 invocations performed while building the tree: one per leaf
+   * plus one per internal pair, i.e. exactly `2n - 1` for `n` leaves. A
+   * regression that re-hashes levels (accidentally quadratic work) inflates
+   * this count, which `test/merkle.test.ts` pins for a 10k-leaf build.
+   */
+  hashCount: number;
 }
 
 /**
@@ -93,6 +100,10 @@ export interface MerkleTree {
  * Leaf order is deterministic: ascending stellar pubkey bytes. The manifest
  * entries may be in any order; the tree pins the order itself, so the root is
  * reproducible from the manifest alone.
+ *
+ * Cost is O(n log n) with O(1) work per comparison: public keys are decoded
+ * exactly once, before the sort, never inside the comparator (a comparator
+ * that decodes re-verifies strkey checksums O(n log n) times).
  *
  * Duplicate payout addresses are rejected: two leaves for one address would
  * make the address's leaf ambiguous (a claim could pick either amount), and the
@@ -104,10 +115,12 @@ export function buildMerkleRoot(entries: MerkleLeaf[]): MerkleTree {
   }
 
   const sorted = entries
-    .map((entry) => ({
-      entry,
-      key: Buffer.from(StrKey.decodeEd25519PublicKey(entry.stellar)),
-    }))
+    .map((entry) => {
+      if (!StrKey.isValidEd25519PublicKey(entry.stellar)) {
+        throw new MerkleError(`invalid stellar public key: '${entry.stellar}'`);
+      }
+      return { entry, key: Buffer.from(StrKey.decodeEd25519PublicKey(entry.stellar)) };
+    })
     .sort((a, b) => Buffer.compare(a.key, b.key));
 
   for (let i = 1; i < sorted.length; i += 1) {
@@ -119,7 +132,11 @@ export function buildMerkleRoot(entries: MerkleLeaf[]): MerkleTree {
     }
   }
 
-  let level = sorted.map(({ entry }) => leafHash(entry.stellar, entry.amount));
+  let hashCount = 0;
+  let level = sorted.map(({ entry }) => {
+    hashCount += 1;
+    return leafHash(entry.stellar, entry.amount);
+  });
   const levels: Buffer[][] = [level];
 
   while (level.length > 1) {
@@ -127,13 +144,18 @@ export function buildMerkleRoot(entries: MerkleLeaf[]): MerkleTree {
     for (let i = 0; i < level.length; i += 2) {
       const left = level[i]!;
       const right = level[i + 1];
-      next.push(right === undefined ? left : hashSortedPair(left, right));
+      if (right === undefined) {
+        next.push(left); // odd node promoted — no hash
+      } else {
+        hashCount += 1;
+        next.push(hashSortedPair(left, right));
+      }
     }
     level = next;
     levels.push(level);
   }
 
-  return { root: level[0]!, leaves: levels[0]!, levels };
+  return { root: level[0]!, leaves: levels[0]!, levels, hashCount };
 }
 
 /**
