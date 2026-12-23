@@ -211,7 +211,7 @@ export function verifyMerkleProof(
   for (const sibling of siblings) {
     hash = hashSortedPair(hash, sibling);
   }
-  return hash.equals(root);
+  return hash.equals(rootBytes);
 }
 
 /** Which side of a pair a sibling sits on. `'left'` folds as sha256(sibling || hash). */
