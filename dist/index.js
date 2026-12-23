@@ -104646,6 +104646,11 @@ function assertUniquePayoutAddresses(entries) {
         ownerByAddress.set(key, entry.github);
     }
 }
+const AUDIT_TRAIL_GUIDE = 'see docs/manifest-audit-and-rollback.md';
+function repairAuditTrail(path, action) {
+    return (`repair the audit trail by ${action} (or restore '${path}' from git history); ` +
+        `${AUDIT_TRAIL_GUIDE}`);
+}
 /** Reads and parses one manifest file, failing loudly with its path on any problem. */
 function readManifestJson(path) {
     let raw;
@@ -104653,17 +104658,15 @@ function readManifestJson(path) {
         raw = (0,external_node_fs_namespaceObject.readFileSync)(path, 'utf8');
     }
     catch (err) {
-        throw new ManifestError(`cannot read committed manifest '${path}': ${describeError(err)}`, {
-            cause: err,
-        });
+        throw new ManifestError(`cannot read committed manifest '${path}' (file): ${describeError(err)}; ` +
+            repairAuditTrail(path, 'checking that the file exists and is readable'), { cause: err });
     }
     try {
         return JSON.parse(raw);
     }
     catch (err) {
-        throw new ManifestError(`committed manifest '${path}' is not valid JSON: ${describeError(err)}`, {
-            cause: err,
-        });
+        throw new ManifestError(`committed manifest '${path}' is not valid JSON (file): ${describeError(err)}; ` +
+            repairAuditTrail(path, 'fixing the JSON syntax'), { cause: err });
     }
 }
 /**
@@ -104685,7 +104688,9 @@ function readLastManifestWindow(manifestDir) {
         if (err.code === 'ENOENT') {
             return null; // no audit trail yet — this is cycle 0
         }
-        throw new ManifestError(`cannot read manifest directory '${manifestDir}': ${describeError(err)}`, { cause: err });
+        throw new ManifestError(`cannot read manifest directory '${manifestDir}': ${describeError(err)}; ` +
+            `repair the audit trail by checking that '${manifestDir}' exists and is readable ` +
+            `(or restore it from git history); ${AUDIT_TRAIL_GUIDE}`, { cause: err });
     }
     // cycle-<id>.json only — dry-run artifacts (cycle-<id>.dry-run.json) never count.
     const ids = entries
@@ -104700,22 +104705,28 @@ function readLastManifestWindow(manifestDir) {
     const path = (0,external_node_path_namespaceObject.join)(manifestDir, `cycle-${lastCycleId}.json`);
     const parsed = readManifestJson(path);
     if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new ManifestError(`committed manifest '${path}' must be a JSON object`);
+        throw new ManifestError(`committed manifest '${path}' has invalid top-level value (field: manifest): expected a JSON object; ` +
+            repairAuditTrail(path, 'replacing the file content with a JSON object'));
     }
     // Legacy manifests predate the version field. Keep the cycle-window audit
     // trail readable for them, but never silently accept an unsupported version.
     const version = parsed.version;
     if (version !== undefined && version !== MANIFEST_FORMAT_VERSION) {
-        throw new ManifestError(`committed manifest '${path}' has unsupported version ${JSON.stringify(version)}; ` +
-            `expected ${MANIFEST_FORMAT_VERSION}`);
+        throw new ManifestError(`committed manifest '${path}' has invalid field 'version': unsupported version ` +
+            `${JSON.stringify(version)}; expected ${MANIFEST_FORMAT_VERSION}; ` +
+            repairAuditTrail(path, `setting version to ${MANIFEST_FORMAT_VERSION}`));
     }
     const cycleId = parsed.cycleId;
     if (cycleId !== lastCycleId) {
-        throw new ManifestError(`committed manifest '${path}' has cycleId=${cycleId}; filename and content disagree`);
+        throw new ManifestError(`committed manifest '${path}' has invalid field 'cycleId': cycleId=${String(cycleId)} ` +
+            `disagrees with filename id ${lastCycleId}; ` +
+            repairAuditTrail(path, `restoring the original cycleId or renaming the file to cycle-${String(cycleId)}.json`));
     }
     const generatedAt = parsed.generatedAt;
     if (typeof generatedAt !== 'string' || Number.isNaN(Date.parse(generatedAt))) {
-        throw new ManifestError(`committed manifest '${path}' is missing a valid generatedAt timestamp`);
+        throw new ManifestError(`committed manifest '${path}' has invalid field 'generatedAt': expected a valid ISO 8601 ` +
+            `timestamp; ` +
+            repairAuditTrail(path, 'fixing generatedAt to a valid ISO 8601 timestamp'));
     }
     return { cycleId: lastCycleId, generatedAt };
 }
@@ -104741,7 +104752,10 @@ function isDecimalString(value) {
 function validateManifest(raw, options = {}) {
     const label = manifestLabel(options);
     const fail = (message) => {
-        throw new ManifestError(`${label}: ${message}`);
+        const repair = options.source === undefined
+            ? 'repair the manifest and re-run verification'
+            : `repair '${options.source}' (or restore it from git history) and re-run verification`;
+        throw new ManifestError(`${label}: ${message}; ${repair} (${AUDIT_TRAIL_GUIDE})`);
     };
     if (!isRecord(raw))
         fail('must be a JSON object');
@@ -104800,11 +104814,20 @@ function validateManifest(raw, options = {}) {
         if (!isDecimalString(item.amount)) {
             fail(`entries[${index}].amount must be a non-negative decimal string (stroops)`);
         }
+        let proof;
+        if (item.proof !== undefined) {
+            if (!Array.isArray(item.proof) ||
+                item.proof.some((sibling) => typeof sibling !== 'string' || !/^[0-9a-fA-F]{64}$/.test(sibling))) {
+                fail(`entries[${index}].proof must be an array of 64-character hex Merkle proof siblings`);
+            }
+            proof = item.proof;
+        }
         return {
             github: item.github,
             stellar: item.stellar,
             issuesClosed: item.issuesClosed,
             amount: item.amount,
+            ...(proof === undefined ? {} : { proof }),
         };
     });
     return {
@@ -104838,7 +104861,11 @@ function verifyManifest(raw, options = {}) {
     }
     const storedRoot = manifest.merkleRoot.toLowerCase();
     if (storedRoot !== computedRoot) {
-        throw new ManifestError(`${label}: merkleRoot mismatch: stored ${storedRoot}, re-derived ${computedRoot}`);
+        const repair = options.source === undefined
+            ? 'repair the manifest merkleRoot or entries and re-run verification'
+            : `repair '${options.source}' (or restore it from git history) and re-run verification`;
+        throw new ManifestError(`${label}: merkleRoot mismatch: stored ${storedRoot}, re-derived ${computedRoot}; ` +
+            `${repair} (${AUDIT_TRAIL_GUIDE})`);
     }
     return { manifest, computedRoot };
 }
@@ -104973,8 +105000,9 @@ function writeManifestFile(opts) {
             allowLegacyUnversioned: true,
         });
         if (validated.cycleId !== opts.manifest.cycleId) {
-            throw new ManifestError(`existing manifest '${path}' has cycleId=${validated.cycleId}; refusing to overwrite it with ` +
-                `cycle ${opts.manifest.cycleId}`);
+            throw new ManifestError(`existing manifest '${path}' has invalid field 'cycleId': cycleId=${validated.cycleId}; ` +
+                `refusing to overwrite it with cycle ${opts.manifest.cycleId}; ` +
+                repairAuditTrail(path, `restoring the original cycleId or writing the new cycle to cycle-${opts.manifest.cycleId}.json`));
         }
         if (!(0,external_node_util_.isDeepStrictEqual)(existing, opts.manifest)) {
             throw new ManifestError(`refusing to overwrite existing manifest '${path}' with different content: the committed ` +
@@ -105051,6 +105079,24 @@ const DEFAULT_MAX_FEE = 10000000n;
  */
 function resolveRpcUrl(rpcUrlInput, network) {
     return rpcUrlInput !== '' ? rpcUrlInput : defaultRpcUrl(network);
+}
+/**
+ * Best-effort extraction of the RPC endpoint for error messages. Prefers the
+ * explicit `rpcUrl` option (threaded from RelayContext) and falls back to the
+ * SDK server's public `serverURL`, so even direct callers that only pass a
+ * server get the endpoint named on failures.
+ */
+function resolveServerRpcUrl(server, rpcUrl) {
+    if (rpcUrl !== undefined && rpcUrl !== '')
+        return rpcUrl;
+    const candidate = server.serverURL;
+    if (candidate === undefined)
+        return undefined;
+    return typeof candidate === 'string' ? candidate : candidate.toString();
+}
+function rpcUrlSuffix(server, rpcUrl) {
+    const url = resolveServerRpcUrl(server, rpcUrl);
+    return url === undefined ? '' : ` (RPC URL: ${url})`;
 }
 /**
  * Builds the relay context (RPC server, vault contract, oracle keypair) for a
@@ -105213,8 +105259,9 @@ function parseCycleInfo(retval) {
  * contract has no record for that cycle. Throws on RPC/auth errors — we never
  * guess when the chain is unreachable.
  */
-async function queryCycleInfo(server, vault, sourcePubkey, networkPassphrase, cycleId) {
-    const account = await loadRelayAccount(server, sourcePubkey, networkPassphrase);
+async function queryCycleInfo(server, vault, sourcePubkey, networkPassphrase, cycleId, rpcUrl) {
+    const suffix = rpcUrlSuffix(server, rpcUrl);
+    const account = await loadRelayAccount(server, sourcePubkey, networkPassphrase, rpcUrl);
     const tx = new transaction_builder/* TransactionBuilder */.Qc(account, { fee: transaction_builder/* BASE_FEE */.hJ, networkPassphrase })
         .addOperation(vault.call('get_cycle_info', scvU64(cycleId)))
         .setTimeout(transaction_builder/* TimeoutInfinite */.KU)
@@ -105224,10 +105271,10 @@ async function queryCycleInfo(server, vault, sourcePubkey, networkPassphrase, cy
         simulation = await server.simulateTransaction(tx);
     }
     catch (err) {
-        throw new RelayError(`get_cycle_info simulation failed: ${describeRelayError(err)}`, { cause: err });
+        throw new RelayError(`get_cycle_info simulation failed: ${describeRelayError(err)}${suffix}`, { cause: err });
     }
     if ('error' in simulation) {
-        throw new RelayError(`get_cycle_info simulation failed: ${simulation.error}`);
+        throw new RelayError(`get_cycle_info simulation failed: ${simulation.error}${suffix}`);
     }
     // A successful invocation always carries a return value — Option::None is
     // an explicit ScVal void. A missing one is not "no cycle": it is a reply we
@@ -105249,7 +105296,7 @@ async function queryCycleInfo(server, vault, sourcePubkey, networkPassphrase, cy
  * Throws {@link RelayError} on a missing cycle or any mismatch.
  */
 async function verifyPostedCycle(opts) {
-    const info = await queryCycleInfo(opts.server, opts.vault, opts.sourcePubkey, opts.networkPassphrase, opts.cycleId);
+    const info = await queryCycleInfo(opts.server, opts.vault, opts.sourcePubkey, opts.networkPassphrase, opts.cycleId, opts.rpcUrl);
     if (info === null) {
         throw new RelayError(`post_cycle_root(${opts.cycleId}) confirmed but get_cycle_info(${opts.cycleId}) returned no cycle; ` +
             `the transaction may have hit a different contract than the registry's vaultContract`);
@@ -105285,17 +105332,18 @@ function ledgerCloseTimeSeconds(raw) {
     return value;
 }
 /** Close time (ISO 8601) of a specific ledger, via RPC getLedgers. */
-async function ledgerCloseTime(server, ledgerSeq) {
+async function ledgerCloseTime(server, ledgerSeq, rpcUrl) {
+    const suffix = rpcUrlSuffix(server, rpcUrl);
     let response;
     try {
         response = await server.getLedgers({ startLedger: ledgerSeq, pagination: { limit: 1 } });
     }
     catch (err) {
-        throw new RelayError(`cannot read ledger ${ledgerSeq} close time from Soroban RPC: ${describeRelayError(err)}`, { cause: err });
+        throw new RelayError(`cannot read ledger ${ledgerSeq} close time from Soroban RPC: ${describeRelayError(err)}${suffix}`, { cause: err });
     }
     const ledger = response.ledgers[0];
     if (ledger === undefined || ledger.sequence !== ledgerSeq) {
-        throw new RelayError(`Soroban RPC returned no ledger ${ledgerSeq} (oldest available: ${response.oldestLedger})`);
+        throw new RelayError(`Soroban RPC returned no ledger ${ledgerSeq} (oldest available: ${response.oldestLedger})${suffix}`);
     }
     return new Date(ledgerCloseTimeSeconds(ledger.ledgerCloseTime) * 1000).toISOString();
 }
@@ -105346,6 +105394,7 @@ async function relayCycleRoot(opts) {
     if (maxFee <= 0n) {
         throw new RelayError(`max_fee must be a positive number of stroops, got ${maxFee}`);
     }
+    const suffix = rpcUrlSuffix(server, opts.rpcUrl);
     const tx = await buildPostCycleRootTx(opts);
     const actualOracle = keypair.publicKey();
     assertTransactionSource(tx, actualOracle);
@@ -105354,7 +105403,7 @@ async function relayCycleRoot(opts) {
         prepared = await server.prepareTransaction(tx);
     }
     catch (err) {
-        throw new RelayError(`prepareTransaction for post_cycle_root failed: ${describeRelayError(err)}`, { cause: err });
+        throw new RelayError(`prepareTransaction for post_cycle_root failed: ${describeRelayError(err)}${suffix}`, { cause: err });
     }
     const footprintSummary = formatSimulationFootprint(prepared);
     if (footprintSummary !== null) {
@@ -105392,10 +105441,10 @@ async function relayCycleRoot(opts) {
         sent = await server.sendTransaction(toSubmit);
     }
     catch (err) {
-        throw new RelayError(`sendTransaction for post_cycle_root failed: ${describeRelayError(err)}`, { cause: err });
+        throw new RelayError(`sendTransaction for post_cycle_root failed: ${describeRelayError(err)}${suffix}`, { cause: err });
     }
     if (sent.status === 'ERROR') {
-        throw new RelayError(`Soroban RPC rejected post_cycle_root (hash=${sent.hash}, status=${sent.status}); inspect the RPC response for details`);
+        throw new RelayError(`Soroban RPC rejected post_cycle_root (hash=${sent.hash}, status=${sent.status}); inspect the RPC response for details${suffix}`);
     }
     info(`post_cycle_root submitted (hash=${sent.hash}, status=${sent.status}); awaiting confirmation...`);
     let confirmed;
@@ -105403,11 +105452,11 @@ async function relayCycleRoot(opts) {
         confirmed = await server.pollTransaction(sent.hash, { attempts: 90 });
     }
     catch (err) {
-        throw new RelayError(`post_cycle_root transaction ${sent.hash} was not confirmed in time: ${describeRelayError(err)}`, { cause: err });
+        throw new RelayError(`post_cycle_root transaction ${sent.hash} was not confirmed in time: ${describeRelayError(err)}${suffix}`, { cause: err });
     }
     if (confirmed.status !== api/* Api */.j.GetTransactionStatus.SUCCESS) {
         const ledger = confirmed.status === api/* Api */.j.GetTransactionStatus.FAILED ? ` (ledger=${confirmed.ledger})` : '';
-        throw new RelayError(`post_cycle_root transaction ${sent.hash} did not land: status=${confirmed.status}${ledger}; inspect the transaction on an explorer`);
+        throw new RelayError(`post_cycle_root transaction ${sent.hash} did not land: status=${confirmed.status}${ledger}; inspect the transaction on an explorer${suffix}`);
     }
     // A SUCCESS status only proves the call executed. Read the cycle back and
     // compare the stored root/amount before reporting the relay as complete —
@@ -105421,6 +105470,7 @@ async function relayCycleRoot(opts) {
         cycleId,
         root,
         totalAmount,
+        ...(opts.rpcUrl === undefined ? {} : { rpcUrl: opts.rpcUrl }),
     });
     info(`verified on-chain: cycle ${cycleId} root and total_amount match the manifest ` +
         `(posted_at=${onChain.postedAt}, claims_started=${onChain.claimsStarted})`);
@@ -105439,21 +105489,22 @@ async function relayCycleRoot(opts) {
  * would not submit cleanly is never reported as a success.
  */
 async function simulateCycleRoot(opts) {
+    const suffix = rpcUrlSuffix(opts.server, opts.rpcUrl);
     const tx = await buildPostCycleRootTx(opts);
     let simulation;
     try {
         simulation = await opts.server.simulateTransaction(tx);
     }
     catch (err) {
-        throw new RelayError(`post_cycle_root simulation failed: ${describeRelayError(err)}`, { cause: err });
+        throw new RelayError(`post_cycle_root simulation failed: ${describeRelayError(err)}${suffix}`, { cause: err });
     }
     if (api/* Api */.j.isSimulationError(simulation)) {
-        throw new RelayError(`post_cycle_root simulation failed: ${simulation.error}; a real relay would be rejected`);
+        throw new RelayError(`post_cycle_root simulation failed: ${simulation.error}; a real relay would be rejected${suffix}`);
     }
     if (api/* Api */.j.isSimulationRestore(simulation)) {
         throw new RelayError(`post_cycle_root simulation needs archived ledger entries restored first ` +
             `(restore resource fee ${simulation.restorePreamble.minResourceFee} stroops); ` +
-            `restore the vault's state before relaying`);
+            `restore the vault's state before relaying${suffix}`);
     }
     const minResourceFee = simulation.minResourceFee;
     if (!/^\d+$/.test(minResourceFee)) {
@@ -105485,7 +105536,7 @@ async function buildPostCycleRootTx(opts) {
         throw new RelayError(`oracle identity mismatch: ORACLE_SECRET_KEY resolves to ${actualOracle}, ` +
             `but the registry's oracleAccount is ${expectedOracleAccount}; refusing to relay`);
     }
-    const account = await loadRelayAccount(server, actualOracle, networkPassphrase);
+    const account = await loadRelayAccount(server, actualOracle, networkPassphrase, opts.rpcUrl);
     return new transaction_builder/* TransactionBuilder */.Qc(account, { fee: transaction_builder/* BASE_FEE */.hJ, networkPassphrase })
         .addOperation(vault.call('post_cycle_root', scvU64(cycleId), 
     // Explicit Bytes(32) — the same value assertRootArgPinned() re-reads
@@ -105500,7 +105551,8 @@ async function buildPostCycleRootTx(opts) {
  * mistake: the SDK reports it as an opaque `Account not found: G...`, so it is
  * translated into a message that says what to do about it.
  */
-async function loadRelayAccount(server, pubkey, networkPassphrase) {
+async function loadRelayAccount(server, pubkey, networkPassphrase, rpcUrl) {
+    const suffix = rpcUrlSuffix(server, rpcUrl);
     try {
         return await server.getAccount(pubkey);
     }
@@ -105511,9 +105563,9 @@ async function loadRelayAccount(server, pubkey, networkPassphrase) {
                 ? ` (testnet: https://friendbot.stellar.org/?addr=${pubkey})`
                 : '';
             throw new RelayError(`relay account ${pubkey} does not exist on ${network}: fund it with XLM${friendbot} ` +
-                `so it can pay transaction fees, then re-run`, { cause: err });
+                `so it can pay transaction fees, then re-run${suffix}`, { cause: err });
         }
-        throw new RelayError(`cannot load relay account ${pubkey} from Soroban RPC: ${describeRelayError(err)}`, { cause: err });
+        throw new RelayError(`cannot load relay account ${pubkey} from Soroban RPC: ${describeRelayError(err)}${suffix}`, { cause: err });
     }
 }
 function isAccountNotFound(err) {
@@ -106290,7 +106342,7 @@ async function main() {
             // Sanity check ONLY — never the primary source of truth. The relay for
             // the manifest's cycle should have landed with a matching posted_at.
             try {
-                const onChain = await queryCycleInfo(server, vault, keypair.publicKey(), networkPassphrase(registry.network), manifestWindow.cycleId);
+                const onChain = await queryCycleInfo(server, vault, keypair.publicKey(), networkPassphrase(registry.network), manifestWindow.cycleId, rpcUrl);
                 if (onChain === null) {
                     core_warning(`sanity check: get_cycle_info(${manifestWindow.cycleId}) returned no cycle on-chain even though ` +
                         `cycle-${manifestWindow.cycleId}.json is committed — that cycle's relay may never have landed; ` +
@@ -106403,6 +106455,7 @@ async function main() {
             cycleId,
             root: merkle.root,
             totalAmount,
+            rpcUrl: relayContext.rpcUrl,
         });
         info(`simulate_relay=true: post_cycle_root(${cycleId}) simulation succeeded — NOT submitted, nothing posted on-chain ` +
             `(minResourceFee=${simulation.minResourceFee} stroops, estimatedFee=${simulation.estimatedFee} stroops, ` +
@@ -106437,6 +106490,7 @@ async function main() {
         totalAmount,
         feeBumpKeypair,
         maxFee,
+        rpcUrl: relayContext.rpcUrl,
     });
     info(`relayed merkle root on-chain: tx=${relayResult.hash} status=${relayResult.status} ledger=${relayResult.ledger}`);
     const summary = summary_summary

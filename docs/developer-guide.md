@@ -49,12 +49,14 @@ src/verify-manifest-cli.ts     standalone verify:manifest entrypoint
 src/relay.ts                   Soroban RPC: cycle query, build/sign/submit/confirm
 schemas/splitstream.schema.ts  the zod registry schema
 schemas/distribution-manifest.schema.json  JSON Schema for distribution manifests
+test/fixtures/manifest.validation-vectors.json  shared valid/invalid manifest fixture vectors (#104)
 Cargo.toml                     Rust workspace root
 contracts/vault/src/           the Soroban vault (lib, storage, merkle, claims)
 contracts/vault/src/test.rs    Rust tests incl. the shared golden Merkle fixture
 ```
 
-Unit suites cover `registry`, `counts`, `manifest`, `merkle` (golden + a
+Unit suites cover `registry`, `counts`, `manifest` (including the shared
+validation vectors in `test/manifest-vectors.test.ts`), `merkle` (golden + a
 measured 10k-leaf scale guard), and `ingest`. `test/relay.test.ts` and
 `test/relay-simulate.test.ts` cover the relay's failure paths and dry-run
 against stubbed RPC servers: a `FAILED` transaction names its ledger, a missing

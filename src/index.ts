@@ -211,6 +211,7 @@ async function main(): Promise<void> {
           keypair.publicKey(),
           networkPassphrase(registry.network),
           manifestWindow.cycleId,
+          rpcUrl,
         );
         if (onChain === null) {
           core.warning(
@@ -360,6 +361,7 @@ async function main(): Promise<void> {
       cycleId,
       root: merkle.root,
       totalAmount,
+      rpcUrl: relayContext!.rpcUrl,
     });
     core.info(
       `simulate_relay=true: post_cycle_root(${cycleId}) simulation succeeded — NOT submitted, nothing posted on-chain ` +
@@ -397,6 +399,7 @@ async function main(): Promise<void> {
     totalAmount,
     feeBumpKeypair,
     maxFee,
+    rpcUrl: relayContext!.rpcUrl,
   });
   core.info(
     `relayed merkle root on-chain: tx=${relayResult.hash} status=${relayResult.status} ledger=${relayResult.ledger}`,
